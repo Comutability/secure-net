@@ -1,0 +1,5 @@
+# Temporary repository-local mitigation for RUSTSEC-2026-0620.
+# Use the unaffected serial backend for both locked Dalek major versions on x86_64.
+# Downstream consumers and builds overriding RUSTFLAGS must configure this separately.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ['--cfg', 'curve25519_dalek_backend="serial"']
