@@ -2,27 +2,34 @@ name: Package
 # Publishes the WebAssembly npm package (pkg/web and pkg/node), built from the Rust core, so apps
 # and sites can vendor one reviewed build instead of rebuilding or porting it. Nothing goes to npm.
 #
-# - Every push to main updates the `wasm-package` branch: one commit holding the package, its
-#   SHA256SUMS and SOURCE (the main commit it was built from). Consumers fetch it with git, e.g.
+# - Each push to main that is still main's head updates the `wasm-package` branch: one commit
+#   holding the package, SHA256SUMS and SOURCE (the main commit it was built from). Fetch with
 #   git clone --depth 1 --branch wasm-package https://github.com/Comutability/secure-net
-# - A published GitHub release also gets the packed .tgz and its checksum attached.
+#   and check SOURCE and SHA256SUMS. Builds from pull requests are never published.
+# - A published GitHub release gets the packed .tgz and its checksum attached, once.
+#
+# Building and testing run with read-only access and no stored credentials; only the publish
+# job can write, and it runs no project code.
 on:
   push:
     branches: [main]
   release:
     types: [published]
 permissions:
-  contents: write
+  contents: read
 concurrency:
-  group: package-${{ github.event_name }}
+  group: package-${{ github.event_name == 'release' && format('release-{0}', github.event.release.id) || 'main' }}
   cancel-in-progress: false
 jobs:
-  package:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -37,23 +44,58 @@ jobs:
           cargo run --manifest-path rust/Cargo.toml --locked -p secure-net-tools -- package
           node -e 'const m = require("./pkg/node/secure_net_wasm.js"); const r = JSON.parse(m.call(JSON.stringify({ op: "canonical", value: { b: 1, a: 2 } }))); if (r.ok !== "{\"a\":2,\"b\":1}") process.exit(1); console.log("pkg/node", m.version(), "ok")'
           npm pack --ignore-scripts
-          sha256sum comutability-secure-net-*.tgz > SHA256SUMS
-      - name: Update the wasm-package branch
-        if: github.event_name == 'push'
+          mkdir -p out/tree
+          cp -r pkg package.json README.md LICENSE out/tree/
+          (cd out/tree && find pkg package.json README.md LICENSE -type f | sort | xargs sha256sum > SHA256SUMS)
+          git rev-parse HEAD > out/tree/SOURCE
+          mv comutability-secure-net-*.tgz out/
+          (cd out && sha256sum comutability-secure-net-*.tgz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ github.run_id }}
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-${{ github.run_id }}
+          path: out
+      - name: Check the files are the ones built
         run: |
-          out=$(mktemp -d)
-          cp -r pkg package.json README.md LICENSE "$out/"
-          (cd "$out" && find pkg package.json README.md LICENSE -type f | sort | xargs sha256sum > SHA256SUMS)
-          printf '%s\n' "$GITHUB_SHA" > "$out/SOURCE"
-          cd "$out"
+          (cd out && sha256sum -c SHA256SUMS)
+          (cd out/tree && sha256sum -c SHA256SUMS)
+      - name: Update the wasm-package branch (only from main's current head)
+        if: github.event_name == 'push'
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BUILT: ${{ github.sha }}
+        run: |
+          remote="https://x-access-token:${TOKEN}@github.com/${REPO}"
+          head=$(git ls-remote "$remote" refs/heads/main | cut -f1)
+          if [ "$head" != "$BUILT" ]; then echo "main has moved on ($head); not publishing the build of $BUILT"; exit 0; fi
+          [ "$(cat out/tree/SOURCE)" = "$BUILT" ] || { echo "SOURCE does not match the commit"; exit 1; }
+          cd out/tree
           git init -q -b wasm-package
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -q -m "WebAssembly package built from $GITHUB_SHA"
-          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" wasm-package
-      - name: Attach to the release
+          git commit -q -m "WebAssembly package built from $BUILT"
+          git push -f "$remote" wasm-package
+      - name: Attach to the release (once; never replaces assets)
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" comutability-secure-net-*.tgz SHA256SUMS --clobber
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$TAG" out/comutability-secure-net-*.tgz out/SHA256SUMS --repo "$REPO"
+          mkdir check && gh release download "$TAG" --repo "$REPO" --dir check --pattern 'comutability-secure-net-*.tgz' --pattern SHA256SUMS
+          (cd check && sha256sum -c SHA256SUMS)
