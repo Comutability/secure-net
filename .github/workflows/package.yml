@@ -55,7 +55,7 @@ jobs:
           rm -f comutability-secure-net-*.tgz
       - uses: actions/upload-artifact@v4
         with:
-          name: package-${{ github.run_id }}
+          name: package-${{ github.run_id }}-${{ github.run_attempt }}
           path: out
           if-no-files-found: error
           retention-days: 7
@@ -68,7 +68,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: package-${{ github.run_id }}
+          name: package-${{ github.run_id }}-${{ github.run_attempt }}
           path: out
       - name: Check the files are the ones built, and exactly the expected set
         working-directory: out/tree
@@ -81,6 +81,8 @@ jobs:
           find . -type f ! -path ./SHA256SUMS ! -path ./SOURCE | sed 's|^\./||' | sort > "$RUNNER_TEMP/actual"
           awk '{print $2}' SHA256SUMS | sort > "$RUNNER_TEMP/listed"
           diff "$RUNNER_TEMP/actual" "$RUNNER_TEMP/listed"
+          # Only the package's own layout may be published.
+          if grep -Ev '^(pkg/(web|node)/[A-Za-z0-9_.-]+|package\.json|README\.md|LICENSE)$' "$RUNNER_TEMP/actual"; then echo "Files outside the package layout (above)"; exit 1; fi
       # If main moves between this check and the push, the branch can briefly hold this (older,
       # genuine main) build until the next run publishes; SOURCE always says which commit it is.
       - name: Update the wasm-package branch (only from main's current head)
