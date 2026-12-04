@@ -57,8 +57,7 @@ version = "0.10"
 version = "0.10"
 
 [dependencies.ed25519-dalek]
-version = "2.0"
-features = ["rand_core"]
+version = "3"
 
 [dependencies.fpe]
 version = "0.6"
@@ -71,7 +70,7 @@ version = "0.13"
 version = "0.13"
 
 [dependencies.hpke]
-version = "0.7"
+version = "0.8"
 features = [
     "hazmat",
     "serialization",
@@ -81,10 +80,10 @@ default-features = false
 package = "hpke-rs"
 
 [dependencies.hpke-rs-crypto]
-version = "0.7"
+version = "0.8"
 
 [dependencies.hpke-rs-rust-crypto]
-version = "0.7"
+version = "0.8"
 features = ["experimental"]
 
 [dependencies.ml-dsa]
@@ -115,6 +114,9 @@ package = "rand_core"
 
 [dependencies.sha2]
 version = "0.11"
+
+[dependencies.zeroize]
+version = "1.8"
 
 [dependencies.thiserror]
 version = "^2.0"
