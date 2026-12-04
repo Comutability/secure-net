@@ -15,8 +15,9 @@ name: Package
 # job can write, and it runs no project code.
 #
 # Operators: to republish, re-run Package for main's current head, not an older run. To roll the
-# branch back to an earlier package, first disable this workflow (or fix main), then restore the
-# earlier commit's tree as a new commit; otherwise an in-flight run can publish over the restore. Runs share
+# branch back to an earlier package, first disable this workflow and wait for any Package run in
+# progress to finish (or fix main), then restore the earlier commit's tree as a new commit;
+# otherwise an in-flight run can publish over the restore. Runs share
 # one queue, and an older run re-run while the current one waits can take its place and then
 # (correctly) decline to publish a stale build.
 on:
@@ -50,6 +51,10 @@ jobs:
         run: |
           version=$(awk '/name = "wasm-bindgen"/{getline; print $3}' rust/Cargo.lock | tr -d '"')
           cargo install --locked wasm-bindgen-cli --version "$version"
+      - name: Known vulnerabilities (the same gate as Test)
+        run: |
+          cargo install --locked cargo-deny --version 0.22.1
+          cargo deny --manifest-path rust/Cargo.toml --config deny.toml check advisories
       - name: Tests, then build, load and pack
         run: |
           cargo test --locked --manifest-path rust/Cargo.toml
