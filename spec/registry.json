@@ -1,6 +1,6 @@
 {
   "about": "The registries of the Commonveil Protocol (CVP-000, section 7). Normative. Changed only by a SNIP, in the same pull request as the part text and code. rust/secure-net-tools checks the reference code against this file and writes spec/REGISTRIES.md and the index in spec/README.md from it.",
-  "release": "0.9.0",
+  "release": "0.10.0",
   "partStatuses": [
     "Reserved",
     "Draft",

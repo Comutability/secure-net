@@ -9,6 +9,10 @@ app, desktop client or self-hosted service using the Rust core, the WebAssembly
 interface, or their own implementation of the published CVP specifications.
 The current AGPL-3.0-only licence still applies to the provided code.
 
+The quickest start is **Sign in with Secure Net** (`signin/`, experimental): a button and a few
+server calls that let people sign in or sign up with an identity from any Secure Net site, with no
+passwords and with hybrid post-quantum signatures. See [`signin/README.md`](../signin/README.md).
+
 ## The boundary between protocol and product
 
 | What you build | Who owns it |
