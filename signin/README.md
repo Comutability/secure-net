@@ -55,6 +55,10 @@ After the first time, the button offers one click: **Continue as alice@chat.exam
     the start and at the end.
   - The home site can see that request: the server's address, the time and its headers. From
     that it can often work out which site you signed in to, and when.
+- **One sign-in at a time per browser.**
+  - The pre-session cookie is shared, so starting a second sign-in in the same browser before the
+    first finishes can make one of them fail.
+  - It fails safe: the person starts again, and neither attempt can sign in as the other.
 - **It trusts the home site to publish the right device list.**
   - A home site that is compromised, or acting maliciously, could add a device of its own and
     sign in as its members.

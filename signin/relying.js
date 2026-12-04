@@ -124,6 +124,8 @@ export function createRelyingSite({ origin, secureNet, store, policy = { signIn:
       // Fetched again now: a device removed since the start can't complete a sign-in.
       const { record: actorRecord } = await homeActor(row.home, site.actorPath, { id: row.actorId }, { id: row.actorId });
       const ok = ask(secureNet, { op: "social.verifySignIn", record: rec, actorRecord, actorId: row.actorId, audience: origin, challenge: row.nonce, minSeq: row.seq, now: now() });
+      // And once more after the network waits, in case the home was blocked meanwhile.
+      if (!homeAllowed(policy, row.home)) throw new SignInError("POLICY", "This site doesn't accept sign-ins from that site.", 403);
       return { actorId: ok.actor, handle: ok.handle, home: row.home, device: ok.device, seq: ok.seq };
     },
   };
