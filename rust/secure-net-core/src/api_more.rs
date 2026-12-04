@@ -202,7 +202,9 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
             "identity.actorId" => json!(idl::actor_id(&req["genesis"])?),
             "identity.receipt" => idl::receipt(&key(req, "siteKey")?, s(req, "site"), s(req, "actor"), s(req, "operation"), crate::js::safe_int(&req["seen"]).map_or_else(now, Ok)?)?,
             "identity.resolve" => {
-let log = idl::verify_log_for(list(req, "ops"), req["expect"].as_str())?;
+// The actor id the receiver asked for is required: a log is only ever checked for someone.
+                let expect = req["expect"].as_str().ok_or_else(|| Error::new("BAD_INPUT", "expect: the actor id this log should belong to"))?;
+                let log = idl::verify_log_for(list(req, "ops"), Some(expect))?;
                 let (times, liars) = idl::receipt_times(list(req, "receipts"), &req["siteKeys"], &log.actor);
                 let mut out = idl::resolve(&log, &times, req);
                 if !liars.is_empty() {
@@ -214,8 +216,8 @@ let log = idl::verify_log_for(list(req, "ops"), req["expect"].as_str())?;
                 out
             }
             "identity.hostAppend" => {
-                let (ops, refused) = idl::host_append(list(req, "stored"), list(req, "incoming"), s(req, "actor"))?;
-                json!({ "ops": ops, "refused": refused })
+                let h = idl::host_append(list(req, "stored"), req["head"].as_str(), list(req, "incoming"), s(req, "actor"))?;
+                json!({ "ops": h.ops, "head": h.head, "refused": h.refused })
             }
             "identity.actorDocument" => idl::actor_document(&key(req, "account")?, &req["resolved"], &req["params"])?,
             "identity.verifyActor" => idl::verify_actor_document(&req["record"], &req["resolved"])?,

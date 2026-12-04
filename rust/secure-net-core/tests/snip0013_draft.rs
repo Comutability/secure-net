@@ -7,8 +7,17 @@ const T0: i64 = 1_800_000_000_000;
 const H: i64 = 3_600_000;
 const HOSTS: [&str; 3] = ["a.example", "b.example", "c.example"];
 
-fn ask(req: Value) -> Result<Value, String> {
+fn raw(req: Value) -> Result<Value, String> {
     call(&req).map_err(|e| format!("{}: {}", e.code, e.message))
+}
+/// As the API, but `identity.resolve` defaults `expect` to the first genesis's actor id.
+fn ask(mut req: Value) -> Result<Value, String> {
+    if req["op"] == "identity.resolve" && req.get("expect").is_none() {
+        if let Some(g) = req["ops"].as_array().and_then(|o| o.iter().find(|x| x["body"]["prev"].is_null())).cloned() {
+            req["expect"] = raw(json!({ "op": "identity.actorId", "genesis": g }))?;
+        }
+    }
+    raw(req)
 }
 fn ok(req: Value) -> Value {
     ask(req).unwrap()
@@ -182,9 +191,9 @@ fn forged_broken_and_rolled_back_logs_are_refused() {
     let out = ok(json!({ "op": "identity.resolve", "ops": [p.genesis, forged], "siteKeys": sites.keys() }));
     assert_eq!(out["head"], id_of(&p.genesis).as_str());
     assert_eq!(out["dropped"], 1);
-    // Two geneses: refused, unless the receiver says which actor it expects.
+    // The expected actor id is required, and picks the genesis.
     let other = person();
-    assert!(ask(json!({ "op": "identity.resolve", "ops": [p.genesis, other.genesis], "siteKeys": sites.keys() })).is_err());
+    assert!(raw(json!({ "op": "identity.resolve", "ops": [p.genesis, other.genesis], "siteKeys": sites.keys() })).is_err());
     let mine = ok(json!({ "op": "identity.actorId", "genesis": p.genesis }));
     assert_eq!(ok(json!({ "op": "identity.resolve", "ops": [p.genesis, other.genesis], "siteKeys": sites.keys(), "expect": mine }))["actor"], mine);
     let op2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": {}, "now": T0 + H }));
@@ -354,7 +363,8 @@ fn second_review_findings() {
     let a = ok(json!({ "op": "identity.actorId", "genesis": g })).as_str().unwrap().to_string();
     let thief = ok(json!({ "op": "createAccount" }));
     let bad = ok(json!({ "op": "identity.next", "signer": account, "prev": g, "changes": { "account": thief["publicKey"], "recovery": [] }, "now": T0 + H }));
-    let good = ok(json!({ "op": "identity.next", "signer": rec_key, "prev": g, "changes": {}, "now": T0 + 2 * H }));
+    let replacement = ok(json!({ "op": "createAccount" }));
+    let good = ok(json!({ "op": "identity.next", "signer": rec_key, "prev": g, "changes": { "account": replacement["publicKey"] }, "now": T0 + 2 * H }));
     let keys: Vec<Value> = ported.iter().map(|_| ok(json!({ "op": "createAccount" }))).collect();
     let mut site_keys = serde_json::Map::new();
     let mut rs = vec![];
@@ -417,51 +427,93 @@ fn third_review_findings() {
     assert_eq!(resolve(&[&p.genesis, &stolen, &recovery], &only_r, &sites, json!({}))["status"], "manual");
 }
 
-/// B. Hosts store append-only, first come first kept, and always keep a recovery from an earlier
-/// point, however much someone holding the account key floods the log.
+/// Hosts keep one main chain and a few short recovery branches, whatever anyone sends; a recovery
+/// from before a takeover always has room; and the host only follows it when told to.
 #[test]
-fn hosts_keep_recoveries_through_a_flood() {
+fn hosts_keep_one_chain_and_recoveries() {
     let p = person();
     let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
-    let append = |stored: &[Value], incoming: &[Value]| ok(json!({ "op": "identity.hostAppend", "stored": stored, "incoming": incoming, "actor": actor }));
+    let append = |stored: &[Value], head: Option<&str>, incoming: &[Value]| ok(json!({ "op": "identity.hostAppend", "stored": stored, "head": head, "incoming": incoming, "actor": actor }));
+    let next = |signer: &Value, prev: &Value, changes: Value| ok(json!({ "op": "identity.next", "signer": signer, "prev": prev, "changes": changes, "now": T0 + H }));
+    let ids = |v: &Value| v["ops"].as_array().unwrap().iter().map(id_of).collect::<Vec<_>>();
 
-    // The owner's next operation arrives first and is kept; the thief's extra siblings aren't.
-    let h2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 48 }, "now": T0 + H }));
-    let thief: Vec<Value> = (0..3).map(|i| ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 100 + i }, "now": T0 + H }))).collect();
-    let mut incoming = vec![h2.clone()];
-    incoming.extend(thief.iter().cloned());
-    let out = append(std::slice::from_ref(&p.genesis), &incoming);
-    let kept: Vec<String> = out["ops"].as_array().unwrap().iter().map(id_of).collect();
-    assert!(kept.contains(&id_of(&h2)));
-    assert_eq!(kept.len(), 3, "genesis, the owner's operation and one of the thief's");
-    assert_eq!(out["refused"].as_array().unwrap().len(), 2);
+    // The owner's operation extends the head; later siblings of an old point are refused.
+    let h2 = next(&p.account, &p.genesis, json!({ "window": 48 }));
+    let late: Vec<Value> = (0..3).map(|i| next(&p.account, &p.genesis, json!({ "window": 100 + i }))).collect();
+    let mut incoming = vec![p.genesis.clone(), h2.clone()];
+    incoming.extend(late.iter().cloned());
+    let out = append(&[], None, &incoming);
+    assert_eq!(out["head"], id_of(&h2).as_str());
+    assert_eq!(ids(&out).len(), 2);
+    assert_eq!(out["refused"].as_array().unwrap().len(), 3);
 
-    // A flood past the host's limit: a binary tree of account-signed operations.
-    let mut stored = vec![p.genesis.clone()];
-    let mut frontier = vec![p.genesis.clone()];
-    let mut n = 0;
-    while stored.len() < 1010 {
-        let mut next = vec![];
-        for parent in &frontier {
-            for _ in 0..2 {
-                n += 1;
-                next.push(ok(json!({ "op": "identity.next", "signer": p.account, "prev": parent, "changes": { "window": 24 + n % 600 }, "now": T0 + H })));
-            }
-        }
-        stored.extend(next.iter().cloned());
-        frontier = next;
+    // A thief with the account key takes over, names their own recovery keys and forks four
+    // recovery branches off their own chain.
+    let thief = ok(json!({ "op": "createAccount" }));
+    let thief_rec: Vec<Value> = (0..4).map(|_| ok(json!({ "op": "createAccount" }))).collect();
+    let t1 = next(&p.account, &h2, json!({ "account": thief["publicKey"], "recovery": thief_rec.iter().map(|k| k["publicKey"].clone()).collect::<Vec<_>>() }));
+    let mut chain = vec![t1.clone()];
+    for i in 0..5 {
+        let prev = chain.last().unwrap().clone();
+        chain.push(next(&thief, &prev, json!({ "window": 30 + i })));
     }
-    let flooded = append(&[], &stored);
-    let held = flooded["ops"].as_array().unwrap().clone();
-    assert_eq!(held.len(), 1000);
-    // The owner's recovery from genesis is still kept; the thief's next account-signed one isn't.
+    let forks: Vec<Value> = (0..5).map(|i| next(&thief_rec[0], &chain[i], json!({ "account": ok(json!({ "op": "createAccount" }))["publicKey"] }))).collect();
+    let mut incoming = chain.clone();
+    incoming.extend(forks.iter().cloned());
+    let out = append(out["ops"].as_array().unwrap(), out["head"].as_str(), &incoming);
+    assert_eq!(out["head"], id_of(chain.last().unwrap()).as_str());
+    assert_eq!(out["refused"].as_array().unwrap().len(), 1, "a fifth branch is refused");
+
+    // The owner's recovery forks earlier than all of them, so it is still kept, and can grow.
     let fresh = ok(json!({ "op": "createAccount" }));
-    let recovery = ok(json!({ "op": "identity.next", "signer": p.recovery, "prev": p.genesis, "changes": { "account": fresh["publicKey"] }, "now": T0 + 2 * H }));
-    let more = ok(json!({ "op": "identity.next", "signer": p.account, "prev": held[1], "changes": { "window": 700 }, "now": T0 + 2 * H }));
-    let out = append(&held, &[more.clone(), recovery.clone()]);
-    let kept: Vec<String> = out["ops"].as_array().unwrap().iter().map(id_of).collect();
-    assert!(kept.contains(&id_of(&recovery)));
-    assert!(!kept.contains(&id_of(&more)));
-    // Nothing stored is ever removed.
-    assert!(held.iter().all(|h| kept.contains(&id_of(h))));
+    let r = ok(json!({ "op": "identity.next", "signer": p.recovery, "prev": h2, "changes": { "account": fresh["publicKey"] }, "now": T0 + 2 * H }));
+    let r2 = next(&fresh, &r, json!({ "window": 60 }));
+    // A recovery that keeps the stolen account key isn't a recovery.
+    let keeps = raw(json!({ "op": "identity.next", "signer": p.recovery, "prev": h2, "changes": {}, "now": T0 + 2 * H }));
+    assert!(keeps.is_err());
+    let stored = out["ops"].as_array().unwrap().clone();
+    let head = out["head"].as_str().unwrap().to_string();
+    let out = append(&stored, Some(&head), &[r.clone(), r2.clone()]);
+    assert!(ids(&out).contains(&id_of(&r)) && ids(&out).contains(&id_of(&r2)));
+    assert_eq!(out["head"], head.as_str(), "the host still follows its main chain");
+    // Nothing stored is ever removed, and the stored part isn't judged again.
+    assert!(stored.iter().all(|x| ids(&out).contains(&id_of(x))));
+
+    // When the host's app decides to follow the recovery, its tip becomes the head.
+    let r3 = next(&fresh, &r2, json!({ "window": 61 }));
+    let adopted = append(out["ops"].as_array().unwrap(), Some(&id_of(&r2)), std::slice::from_ref(&r3));
+    assert_eq!(adopted["head"], id_of(&r3).as_str());
+}
+
+/// Fourth-round review: repeats can't push a log over the limit, conflicts stay small, and a
+/// re-signed genesis doesn't move a receiver's pinned head.
+#[test]
+fn fourth_review_findings() {
+    let p = person();
+    let sites = Sites::new();
+    let (_, recovery) = takeover(&p);
+    // 1. Twenty thousand copies of one operation are one operation.
+    let mut ops = vec![p.genesis.clone(), recovery.clone()];
+    ops.extend(std::iter::repeat_n(recovery.clone(), 20_000));
+    let refs: Vec<&Value> = ops.iter().collect();
+    assert_eq!(resolve(&refs, &[], &sites, json!({}))["head"], id_of(&recovery).as_str());
+    // 4. Conflicts name branches, not every leaf.
+    let alt = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 96 }, "now": T0 + H }));
+    let out = resolve(&[&p.genesis, &alt, &recovery], &[], &sites, json!({ "choice": id_of(&recovery) }));
+    assert!(out["conflicts"][0]["branches"].is_array());
+    // 6. A receiver pinned at the genesis keeps that id even if a re-signed copy sorts lower.
+    let mut found = None;
+    for _ in 0..16 {
+        let g2 = ok(json!({ "op": "identity.genesis", "account": p.account, "params": {
+            "recovery": p.genesis["body"]["recovery"], "handles": p.genesis["body"]["handles"], "hosts": p.genesis["body"]["hosts"], "now": T0 } }));
+        if id_of(&g2) < id_of(&p.genesis) {
+            found = Some(g2);
+            break;
+        }
+    }
+    if let Some(g2) = found {
+        let out = resolve(&[&p.genesis, &g2], &[], &sites, json!({ "pinned": id_of(&p.genesis) }));
+        assert_eq!(out["status"], "ok");
+        assert_eq!(out["head"], id_of(&p.genesis).as_str());
+    }
 }

@@ -24,7 +24,9 @@ const HOUR_MS: i64 = 3_600_000;
 /// How deep a log may grow (its highest seq), and how many operations a receiver keeps.
 const MAX_OPS: usize = 1000;
 /// The most operations a receiver will look at before pruning; more is refused outright.
-const MAX_INPUT: usize = 20_000;
+/// The most distinct, well-formed operations a receiver checks; it reads at most `MAX_RAW` entries.
+const MAX_INPUT: usize = 5_000;
+const MAX_RAW: usize = 100_000;
 const LINK_TYPES: [&str; 4] = ["activitypub", "atproto", "web", "secure-net"];
 const OP_FIELDS: [&str; 12] = ["v", "prev", "seq", "account", "recovery", "window", "handles", "hosts", "links", "issued", "end", "from"];
 /// Priority of the account key: lower than every recovery key (recovery key `i` has priority `i`).
@@ -174,6 +176,9 @@ pub fn next(signer: &SigningKey, prev: &Value, changes: &Value, now: i64) -> Res
     obj.insert("issued".into(), json!(now));
     check_body(&body)?;
     let op = sign(OPERATION, &body, signer)?;
+    if signer_priority(&op, pb).is_some_and(|p| p < ACCOUNT) && body["account"] == pb["account"] {
+        return Err(err("BAD_INPUT", "A recovery must replace the account key"));
+    }
     if signer_priority(&op, pb).is_none() {
         return Err(err("BAD_INPUT", "Only the account key or a recovery key named in the previous operation may sign"));
     }
@@ -188,8 +193,6 @@ struct Node {
     /// The signer's public key.
     signer: String,
     children: Vec<String>,
-    /// Hosts only: whether this operation was stored within the host's limit (`host_append`).
-    within_cap: bool,
 }
 
 /// A checked identity log: every operation verified against the keys of the one before it.
@@ -235,8 +238,8 @@ pub fn verify_log(ops: &[Value]) -> Result<Log> {
 /// receiver that merges what several hosts serve. Nothing valid is ever pruned: limits on size are
 /// the hosts' job (`host_append`), and a receiver refuses only more than 20,000 operations.
 pub fn verify_log_for(ops: &[Value], expect: Option<&str>) -> Result<Log> {
-    if ops.is_empty() || ops.len() > MAX_INPUT {
-        return Err(err("BAD_LOG", format!("A log has 1 to {MAX_INPUT} operations")));
+    if ops.is_empty() || ops.len() > MAX_RAW {
+        return Err(err("BAD_LOG", format!("At most {MAX_RAW} entries")));
     }
     let mut by_id: BTreeMap<String, &Value> = BTreeMap::new();
     let mut dropped = 0;
@@ -248,12 +251,16 @@ pub fn verify_log_for(ops: &[Value], expect: Option<&str>) -> Result<Log> {
             None => dropped += 1,
         }
     }
+    // Counted after duplicates and junk are removed, so repeats can't push a log over the limit.
+    if by_id.len() > MAX_INPUT {
+        return Err(err("BAD_LOG", format!("More than {MAX_INPUT} distinct operations; a host following SNIP-0013 never serves that many")));
+    }
     let mut log = start(&by_id, expect)?;
     log.dropped += dropped;
     let mut rest: Vec<(i64, &String, &&Value)> = by_id.iter().filter(|(id, _)| !log.nodes.contains_key(*id) && !log.aliases.contains_key(*id)).map(|(id, op)| (safe_int(&op["body"]["seq"]).unwrap_or(0), id, op)).collect();
     rest.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     for (_, id, op) in rest {
-        if log.add(id, op, true).is_err() {
+        if log.add(id, op).is_err() {
             log.dropped += 1;
         }
     }
@@ -286,7 +293,7 @@ fn start(by_id: &BTreeMap<String, &Value>, expect: Option<&str>) -> Result<Log> 
     }
     let (gid, g, actor) = found[0].clone();
     let account = g["body"]["account"].as_str().unwrap_or_default().to_string();
-    let mut nodes = HashMap::from([(gid.clone(), Node { record: g.clone(), parent: None, priority: ACCOUNT, signer: account, children: vec![], within_cap: true })]);
+    let mut nodes = HashMap::from([(gid.clone(), Node { record: g.clone(), parent: None, priority: ACCOUNT, signer: account, children: vec![] })]);
     let mut aliases = HashMap::new();
     for (id, _, _) in &found[1..] {
         aliases.insert(id.clone(), gid.clone());
@@ -295,14 +302,9 @@ fn start(by_id: &BTreeMap<String, &Value>, expect: Option<&str>) -> Result<Log> 
     Ok(Log { actor, genesis: gid, nodes: std::mem::take(&mut nodes), aliases, alias_records, dropped: 0 })
 }
 
-/// A host keeps at most this many operations in the ordinary way (`host_append`).
-const HOST_CAP: usize = 1000;
-/// At each fork point a host keeps at most this many children signed by any one key.
-const MAX_SAME_SIGNER: usize = 2;
-
 impl Log {
     /// Attach `op` (already well formed) to its parent, checking seq, end and signer.
-    fn add(&mut self, id: &str, op: &Value, within_cap: bool) -> std::result::Result<(), &'static str> {
+    fn add(&mut self, id: &str, op: &Value) -> std::result::Result<(), &'static str> {
         if self.nodes.contains_key(id) || self.aliases.contains_key(id) {
             return Ok(());
         }
@@ -316,6 +318,9 @@ impl Log {
             return Err("seq isn't continuous");
         }
         let priority = signer_priority(op, &pb).ok_or("signed by a key the previous operation doesn't name")?;
+        if priority < ACCOUNT && op["body"]["account"] == pb["account"] {
+            return Err("a recovery must replace the account key");
+        }
         let mut keys = HashMap::new();
         for k in std::iter::once(&pb["account"]).chain(pb["recovery"].as_array().into_iter().flatten()) {
             if let Some(k) = k.as_str() {
@@ -325,70 +330,147 @@ impl Log {
         verify(op, |k| keys.get(k).cloned(), Some(&[OPERATION])).map_err(|_| "bad signature")?;
         let signer = if priority == ACCOUNT { pb["account"].as_str() } else { pb["recovery"][priority as usize].as_str() }.unwrap_or_default().to_string();
         self.nodes.get_mut(&prev).ok_or("its prev isn't in the log")?.children.push(id.to_string());
-        self.nodes.insert(id.to_string(), Node { record: op.clone(), parent: Some(prev), priority, signer, children: vec![], within_cap });
+        self.nodes.insert(id.to_string(), Node { record: op.clone(), parent: Some(prev), priority, signer, children: vec![] });
         Ok(())
     }
 }
 
-/// Hosts (SNIP-0013 "Size"): append `incoming` to the `stored` log of `actor`, in arrival order,
-/// never removing anything already stored. Returns the new stored log and the ids refused.
+/// Hosts: at most this many recovery branches, unless a new one forks from an earlier point than
+/// all of them (only someone holding a recovery key from before a takeover can do that).
+const MAX_RECOVERY_BRANCHES: usize = 4;
+/// Hosts: a recovery branch is a chain of at most this many operations until the host follows it.
+const MAX_BRANCH_LEN: usize = 32;
+
+/// What a host holds after `host_append`.
+pub struct Hosted {
+    /// Every operation stored, in the order it was accepted (parents before children).
+    pub ops: Vec<Value>,
+    /// The head the host follows: the tip of its main chain.
+    pub head: String,
+    /// Record ids refused (empty strings for operations too malformed to have one).
+    pub refused: Vec<String>,
+}
+
+impl Log {
+    /// Rebuild a node from a host's own storage, already checked when it was accepted.
+    fn attach_trusted(&mut self, id: &str, op: &Value) -> bool {
+        let Some(prev) = op["body"]["prev"].as_str().map(str::to_string) else { return false };
+        let Some(parent) = self.nodes.get(&prev) else { return false };
+        let pb = parent.record["body"].clone();
+        let Some(priority) = signer_priority(op, &pb) else { return false };
+        let signer = if priority == ACCOUNT { pb["account"].as_str() } else { pb["recovery"][priority as usize].as_str() }.unwrap_or_default().to_string();
+        if let Some(p) = self.nodes.get_mut(&prev) {
+            p.children.push(id.to_string());
+        }
+        self.nodes.insert(id.to_string(), Node { record: op.clone(), parent: Some(prev), priority, signer, children: vec![] });
+        true
+    }
+
+    fn seq_of(&self, id: &str) -> i64 {
+        safe_int(&self.nodes[id].record["body"]["seq"]).unwrap_or(0)
+    }
+}
+
+/// Hosts (SNIP-0013 "Size"): add `incoming` operations, in arrival order, to the `stored` log of
+/// `actor`, whose main chain ends at `head` (the genesis if `None`). Nothing stored is ever removed
+/// or judged again. An operation is kept only if it is valid and:
 ///
-/// - At each fork point a host keeps at most two children signed by any one key, first come first
-///   kept: enough to show that a key signed conflicting operations.
-/// - Past 1,000 operations it keeps only operations signed by a recovery key their parent names,
-///   and only when the parent was kept within the 1,000. So a recovery from any earlier point is
-///   always kept, however much someone holding the account key floods the log, and the total stays
-///   under 9,000.
-/// - Operations that don't check out are refused.
-pub fn host_append(stored: &[Value], incoming: &[Value], actor: &str) -> Result<(Vec<Value>, Vec<String>)> {
-    let mut geneses: BTreeMap<String, &Value> = BTreeMap::new();
-    for op in stored.iter().chain(incoming) {
-        if op["body"]["prev"].is_null() {
-            if let Some(id) = well_formed(op) {
-                geneses.insert(id, op);
+/// - **extends the head**: it becomes the new head (first come, first kept: a second child of an
+///   old point on the main chain is refused, so equivocation can't grow the log);
+/// - **starts a recovery branch**: signed by a recovery key its parent names, forking from the main
+///   chain at a point with no recovery branch yet, while there are fewer than four such branches or
+///   it forks earlier than all of them; or
+/// - **extends a recovery branch**: added to its tip while the branch has fewer than 32 operations.
+///
+/// So a host holds at most 1,000 operations on its main chain plus a few short recovery branches,
+/// whatever anyone sends; and a recovery from before a takeover always has room. A host moves its
+/// head onto a recovery branch only when its app decides to (`resolve`, or the person's decision),
+/// by passing that branch's tip as `head`; the branch then becomes its main chain.
+pub fn host_append(stored: &[Value], head: Option<&str>, incoming: &[Value], actor: &str) -> Result<Hosted> {
+    let mut log: Option<Log> = None;
+    let mut ops = vec![];
+    for op in stored {
+        let Some(id) = well_formed(op) else { continue };
+        match log.as_mut() {
+            None if op["body"]["prev"].is_null() => {
+                log = Some(start(&BTreeMap::from([(id, op)]), Some(actor))?);
+                ops.push(op.clone());
             }
+            Some(l) => {
+                if l.attach_trusted(&id, op) {
+                    ops.push(op.clone());
+                }
+            }
+            None => {}
         }
     }
-    let mut log = start(&geneses, Some(actor))?;
-    let mut out: Vec<Value> = vec![];
     let mut refused = vec![];
-    let mut counts: HashMap<(String, String), usize> = HashMap::new();
-    let mut seen = HashSet::new();
-    for op in stored.iter().chain(incoming) {
-        let Some(id) = well_formed(op) else {
-            refused.push(record_id(op).unwrap_or_default());
-            continue;
-        };
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        if op["body"]["prev"].is_null() {
-            if log.nodes.contains_key(&id) || log.aliases.contains_key(&id) {
-                out.push(op.clone());
-            } else {
-                refused.push(id);
+    let mut rest = incoming.iter();
+    if log.is_none() {
+        // The first valid genesis for this actor to arrive.
+        for op in rest.by_ref() {
+            let id = well_formed(op);
+            if let Some(l) = id.as_ref().filter(|_| op["body"]["prev"].is_null()).and_then(|id| start(&BTreeMap::from([(id.clone(), op)]), Some(actor)).ok()) {
+                log = Some(l);
+                ops.push(op.clone());
+                break;
             }
+            refused.push(id.unwrap_or_default());
+        }
+    }
+    let Some(mut log) = log else { return Err(err("BAD_LOG", "No genesis for this identity")) };
+    let mut head = head.map(str::to_string).unwrap_or_else(|| log.genesis.clone());
+    if !log.nodes.contains_key(&head) {
+        return Err(err("BAD_INPUT", "The head isn't in the stored log"));
+    }
+    let mut main: HashSet<String> = HashSet::new();
+    let mut c = Some(head.clone());
+    while let Some(id) = c {
+        c = log.nodes[&id].parent.clone();
+        main.insert(id);
+    }
+    for op in rest {
+        let Some(id) = well_formed(op) else {
+            refused.push(String::new());
+            continue;
+        };
+        if log.nodes.contains_key(&id) {
             continue;
         }
-        let raw = op["body"]["prev"].as_str().unwrap_or_default();
-        let prev = log.aliases.get(raw).cloned().unwrap_or_else(|| raw.to_string());
-        let Some(parent) = log.nodes.get(&prev) else {
+        let Some(prev) = op["body"]["prev"].as_str().map(str::to_string).filter(|p| log.nodes.contains_key(p)) else {
             refused.push(id);
             continue;
         };
-        let parent_within = parent.within_cap;
-        let priority = signer_priority(op, &parent.record["body"]);
-        let key = (prev.clone(), op["sig"]["kid"].as_str().unwrap_or_default().to_string());
-        let within = log.nodes.len() < HOST_CAP;
-        let allowed = counts.get(&key).copied().unwrap_or(0) < MAX_SAME_SIGNER && (within || (parent_within && priority.is_some_and(|p| p < ACCOUNT)));
-        if !allowed || log.add(&id, op, within).is_err() {
+        let priority = signer_priority(op, &log.nodes[&prev].record["body"]);
+        let recovery = priority.is_some_and(|p| p < ACCOUNT);
+        let kind = if prev == head {
+            Some("extend")
+        } else if main.contains(&prev) {
+            // A new recovery branch.
+            let forks: Vec<&String> = main.iter().filter(|m| log.nodes[*m].children.iter().any(|ch| !main.contains(ch) && log.nodes[ch].priority < ACCOUNT)).collect();
+            let free_here = !forks.contains(&&prev);
+            let earliest = forks.iter().map(|f| log.seq_of(f)).min().unwrap_or(i64::MAX);
+            (recovery && free_here && (forks.len() < MAX_RECOVERY_BRANCHES || log.seq_of(&prev) < earliest)).then_some("branch")
+        } else {
+            // The tip of a recovery branch that is still short enough.
+            let mut root = prev.clone();
+            while let Some(p) = log.nodes[&root].parent.clone().filter(|p| !main.contains(p)) {
+                root = p;
+            }
+            let ok = log.nodes[&prev].children.is_empty() && log.nodes[&root].priority < ACCOUNT && log.subtree(&root).len() < MAX_BRANCH_LEN;
+            ok.then_some("tip")
+        };
+        if kind.is_none() || log.add(&id, op).is_err() {
             refused.push(id);
             continue;
         }
-        *counts.entry(key).or_insert(0) += 1;
-        out.push(op.clone());
+        if kind == Some("extend") {
+            main.insert(id.clone());
+            head = id;
+        }
+        ops.push(op.clone());
     }
-    Ok((out, refused))
+    Ok(Hosted { ops, head, refused })
 }
 
 impl Log {
@@ -416,7 +498,17 @@ impl Log {
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.nodes.contains_key(id)
+        self.nodes.contains_key(id) || self.aliases.contains_key(id)
+    }
+
+    /// The node id for `id`: other spellings of the genesis are the genesis.
+    fn canon<'a>(&'a self, id: &'a str) -> &'a str {
+        self.aliases.get(id).map_or(id, String::as_str)
+    }
+
+    /// Up to 16 leaves under `id`, for showing a branch to the person.
+    fn some_leaves(&self, id: &str) -> Value {
+        json!(self.subtree(id).into_iter().filter(|x| self.nodes[x].children.is_empty()).take(16).collect::<Vec<_>>())
     }
 
     /// The operations kept after pruning, shallowest first: what a host stores and serves.
@@ -559,14 +651,14 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
     if let Some(e) = o["expect"].as_str().filter(|e| *e != log.actor) {
         return json!({ "actor": log.actor, "status": "refused", "head": null, "notes": [format!("This is the log of {}, not of {e}", log.actor)], "candidates": [] });
     }
-    let pinned = o["pinned"].as_str();
+    let pinned = o["pinned"].as_str().map(|p| log.canon(p));
     // The person's decisions (section 3.10, decision 4): final, so they win over any verdict.
     let choices: Vec<&str> = match &o["choice"] {
         Value::String(c) => vec![c.as_str()],
         Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
         _ => vec![],
     };
-    let choices: Vec<&str> = choices.into_iter().filter(|c| log.contains(c)).collect();
+    let choices: Vec<&str> = choices.into_iter().filter(|c| log.contains(c)).map(|c| log.canon(c)).collect();
     let mut notes = vec![];
     let mut replaced: Vec<String> = vec![];
     let mut status = "ok";
@@ -581,13 +673,13 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
             cur = children[0].clone();
             continue;
         }
-        let leaves = |c: &String| json!(log.subtree(c).into_iter().filter(|id| log.nodes[id].children.is_empty()).collect::<Vec<_>>());
         let f = log.nodes[&cur].record["body"].clone();
         let follow = |want: Option<&str>| want.and_then(|w| children.iter().find(|c| log.is_ancestor_or_self(c, w)).cloned());
-        let candidates: Vec<Value> = children.iter().map(leaves).collect();
+        // Conflicts name the fork point and its branches only, so a crafted log can't make this
+        // answer huge; the leaves are listed (16 per branch at most) only where the person must choose.
         if let Some(next) = choices.iter().find_map(|c| follow(Some(c))) {
             notes.push("Followed the person's decision at this fork".into());
-            conflicts.push(json!({ "forkPoint": cur, "candidates": candidates }));
+            conflicts.push(json!({ "forkPoint": cur, "branches": children }));
             status = "manual";
             cur = next;
             continue;
@@ -614,13 +706,14 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
         notes.push(why);
         // Manual: the person's choice wins, then whatever this receiver had pinned.
         // The conflict is always reported, even when a choice or pin decides which branch to follow.
-        conflicts.push(json!({ "forkPoint": cur, "candidates": candidates }));
+        conflicts.push(json!({ "forkPoint": cur, "branches": children }));
         match follow(pinned) {
             Some(next) => {
                 status = "manual";
                 cur = next;
             }
             None => {
+                let candidates: Vec<Value> = children.iter().map(|c| log.some_leaves(c)).collect();
                 return json!({ "actor": log.actor, "status": "manual", "head": null, "forkPoint": cur, "notes": notes, "candidates": candidates, "conflicts": conflicts });
             }
         }
@@ -634,7 +727,12 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
         }
     }
     let state = &log.nodes[&cur].record["body"];
-    json!({ "actor": log.actor, "status": status, "head": cur, "seq": state["seq"], "state": state, "notes": notes, "candidates": [], "conflicts": conflicts, "ended": state["end"] == true })
+    // If the head is the genesis, a pinned other spelling of it is the head this receiver knows.
+    let head = match o["pinned"].as_str() {
+        Some(p) if cur == log.genesis && log.canon(p) == cur => p.to_string(),
+        _ => cur.clone(),
+    };
+    json!({ "actor": log.actor, "status": status, "head": head, "seq": state["seq"], "state": state, "notes": notes, "candidates": [], "conflicts": conflicts, "ended": state["end"] == true })
 }
 
 /// A version 2 actor document for a resolved log head. `p`: `{ type, name, summary, icon, devices,
