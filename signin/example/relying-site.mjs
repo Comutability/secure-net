@@ -17,6 +17,15 @@ const origin = process.env.SITE_ORIGIN;
 const secureNet = createRequire(import.meta.url)("../../pkg/node/secure_net_wasm.js");
 const site = createRelyingSite({ origin, secureNet, store: memoryStore() });
 const sessions = new Map(); // session cookie -> { actorId, handle }. Key your accounts by actorId.
+// start fetches from other sites: limit it per address (20 an hour) and in total (2,000 an hour).
+const starts = new Map();
+function allowStart(address) {
+  const hour = Math.floor(Date.now() / 3600000), key = `${hour}|${address}`, total = `${hour}|*`;
+  for (const k of starts.keys()) if (!k.startsWith(`${hour}|`)) starts.delete(k);
+  if ((starts.get(key) || 0) >= 20 || (starts.get(total) || 0) >= 2000) return false;
+  starts.set(key, (starts.get(key) || 0) + 1); starts.set(total, (starts.get(total) || 0) + 1);
+  return true;
+}
 
 const page = (body) => `<!doctype html><html lang="en-GB"><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Example site</title><body>${body}</body></html>`;
 const send = (res, status, body, headers = {}) => { res.writeHead(status, { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff", ...headers }); res.end(body); };
@@ -38,6 +47,7 @@ http.createServer(async (req, res) => {
       if (!sameOrigin(req.headers.origin, origin) || !String(req.headers["content-type"]).startsWith("application/json")) return json(res, 403, { message: "Same-origin JSON requests only." });
       const data = await body(req);
       if (url.pathname === "/secure-net/start") {
+        if (!allowStart(req.socket.remoteAddress)) return json(res, 429, { message: "Too many sign-in attempts. Try again later." });
         const r = await site.start(data.handle);
         return json(res, 200, { redirect: r.redirect }, { "set-cookie": setCookieHeader(r.cookie) });
       }

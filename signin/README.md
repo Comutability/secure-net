@@ -127,7 +127,8 @@ You need:
 - **Production store.** Your `take(nonce, browserHash)` must return the row and delete it, or mark
   it used, in one atomic step, so each challenge works once.
   - Rows look like `{ nonce, browserHash, actorId, seq, handle, home, expiresAt }`.
-  - Clear expired rows from time to time.
+  - Clear expired rows from time to time, and cap how many can be live at once
+    (`memoryStore` keeps at most 10,000 by default).
 - **Rate-limit `start`.** It fetches from other sites, so limit it per address (and in total).
 - **Run `start` and `complete` where they can't reach your private network.**
   - The kit refuses IP addresses (including hex forms), ports and plain-http homes.

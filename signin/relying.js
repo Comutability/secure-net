@@ -58,7 +58,7 @@ export function createRelyingSite({ origin, secureNet, store, policy = { signIn:
     let res;
     try { res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(TIMEOUT_MS) }); }
     catch { throw new SignInError("UNREACHABLE", "The home site could not be reached. It may be offline.", 502); }
-    if (res.status === 404) return null;
+    if (res.status === 404) { await res.body?.cancel(); return null; }
     if (!res.ok) { await res.body?.cancel(); throw new SignInError("UNREACHABLE", `The home site answered with an error (${res.status}).`, 502); }
     const text = await readCapped(res);
     try { return JSON.parse(text); } catch { throw new SignInError("BAD_HOME", "The home site didn't send a Secure Net record.", 502); }
@@ -118,6 +118,8 @@ export function createRelyingSite({ origin, secureNet, store, policy = { signIn:
       // Single use: take() must remove or mark the row in the same step, so a second attempt finds nothing.
       const row = await store.take(challenge, await sha256(browserToken));
       if (!row || row.expiresAt < now()) throw new SignInError("EXPIRED", "This sign-in has expired or was already used. Start again.", 401);
+      // The policy is checked again: blocking a home also stops sign-ins it had already started.
+      if (!homeAllowed(policy, row.home)) throw new SignInError("POLICY", "This site doesn't accept sign-ins from that site.", 403);
       const site = await homeSite(row.home);
       // Fetched again now: a device removed since the start can't complete a sign-in.
       const { record: actorRecord } = await homeActor(row.home, site.actorPath, { id: row.actorId }, { id: row.actorId });

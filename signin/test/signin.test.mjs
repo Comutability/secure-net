@@ -135,6 +135,18 @@ test("the memory store prunes expired challenges as new ones arrive", async () =
   await store.save({ nonce: "live", browserHash: "h", expiresAt: t + 600000 });
   assert.equal(store.size(), 1);
   assert.equal((await store.take("live", "h")).nonce, "live");
+  const small = memoryStore({ maxRows: 2 });
+  await small.save({ nonce: "a", browserHash: "h", expiresAt: t + 600000 });
+  await small.save({ nonce: "b", browserHash: "h", expiresAt: t + 600000 });
+  await assert.rejects(small.save({ nonce: "c", browserHash: "h", expiresAt: t + 600000 }), { code: "BUSY", status: 503 });
+});
+
+test("blocking a home also stops sign-ins it had already started", async () => {
+  const home = homeSite(), policy = { signIn: { homes: "any" }, block: [] };
+  const { site } = relying(home, { policy });
+  const started = await site.start(`alice@${HOME}`), record = await browserRoundTrip(home, started);
+  policy.block.push(HOME);
+  await assert.rejects(site.complete({ record, browserToken: started.cookie.value }), { code: "POLICY" });
 });
 
 test("the home page refuses requests whose return address points elsewhere", () => {
