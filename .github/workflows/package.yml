@@ -12,6 +12,10 @@ name: Package
 #
 # Building and testing run with read-only access and no stored credentials; only the publish
 # job can write, and it runs no project code.
+#
+# Operators: to republish, re-run Package for main's current head, not an older run. Runs share
+# one queue, and an older run re-run while the current one waits can take its place and then
+# (correctly) decline to publish a stale build.
 on:
   push:
     branches: [main]
@@ -66,8 +70,17 @@ jobs:
         with:
           name: package-${{ github.run_id }}
           path: out
-      - name: Check the files are the ones built
-        run: (cd out/tree && sha256sum -c SHA256SUMS)
+      - name: Check the files are the ones built, and exactly the expected set
+        working-directory: out/tree
+        run: |
+          sha256sum -c SHA256SUMS
+          for f in pkg/web/secure_net_wasm.js pkg/web/secure_net_wasm_bg.wasm pkg/node/secure_net_wasm.js pkg/node/secure_net_wasm_bg.wasm package.json README.md LICENSE SOURCE; do
+            [ -s "$f" ] || { echo "Missing required file: $f"; exit 1; }
+          done
+          # Everything in the tree is listed in SHA256SUMS (apart from SHA256SUMS and SOURCE), and nothing else.
+          find . -type f ! -name SHA256SUMS ! -name SOURCE | sed 's|^\./||' | sort > "$RUNNER_TEMP/actual"
+          awk '{print $2}' SHA256SUMS | sort > "$RUNNER_TEMP/listed"
+          diff "$RUNNER_TEMP/actual" "$RUNNER_TEMP/listed"
       # If main moves between this check and the push, the branch can briefly hold this (older,
       # genuine main) build until the next run publishes; SOURCE always says which commit it is.
       - name: Update the wasm-package branch (only from main's current head)
