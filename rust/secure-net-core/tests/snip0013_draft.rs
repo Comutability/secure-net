@@ -492,9 +492,9 @@ fn fourth_review_findings() {
     let p = person();
     let sites = Sites::new();
     let (_, recovery) = takeover(&p);
-    // 1. Twenty thousand copies of one operation are one operation.
+    // 1. Ten thousand copies of one operation are one operation.
     let mut ops = vec![p.genesis.clone(), recovery.clone()];
-    ops.extend(std::iter::repeat_n(recovery.clone(), 20_000));
+    ops.extend(std::iter::repeat_n(recovery.clone(), 10_000));
     let refs: Vec<&Value> = ops.iter().collect();
     assert_eq!(resolve(&refs, &[], &sites, json!({}))["head"], id_of(&recovery).as_str());
     // 4. Conflicts name branches, not every leaf.
@@ -516,4 +516,76 @@ fn fourth_review_findings() {
         assert_eq!(out["status"], "ok");
         assert_eq!(out["head"], id_of(&p.genesis).as_str());
     }
+}
+
+/// Fifth-round review: branches admitted by forking earlier stay short, and a re-signed genesis
+/// can't lock a new host out of the owner's log.
+#[test]
+fn fifth_review_findings() {
+    let p = person();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    let append = |stored: &[Value], head: Option<&str>, incoming: &[Value]| ok(json!({ "op": "identity.hostAppend", "stored": stored, "head": head, "incoming": incoming, "actor": actor }));
+    let next = |signer: &Value, prev: &Value, changes: Value| ok(json!({ "op": "identity.next", "signer": signer, "prev": prev, "changes": changes, "now": T0 + H }));
+    let fresh = || ok(json!({ "op": "createAccount" }));
+
+    // B1. The thief keeps its own recovery key named on its chain and forks branches in decreasing
+    // order. Only the four that fork earliest may grow past 3.
+    let thief = fresh();
+    let thief_rec = fresh();
+    let mut chain = vec![next(&p.account, &p.genesis, json!({ "account": thief["publicKey"], "recovery": [thief_rec["publicKey"]] }))];
+    for i in 0..8 {
+        let prev = chain.last().unwrap().clone();
+        chain.push(next(&thief, &prev, json!({ "window": 30 + i })));
+    }
+    let mut incoming = vec![p.genesis.clone()];
+    incoming.extend(chain.iter().cloned());
+    let mut out = append(&[], None, &incoming);
+    let head = out["head"].as_str().unwrap().to_string();
+    // Branches off chain[7], chain[6], ... chain[1]: each forks earlier than all before it.
+    let mut lens = vec![];
+    for i in (1..8).rev() {
+        let k = fresh();
+        let root = next(&thief_rec, &chain[i], json!({ "account": k["publicKey"] }));
+        let mut branch = vec![root];
+        for j in 0..6 {
+            let prev = branch.last().unwrap().clone();
+            branch.push(next(&k, &prev, json!({ "window": 40 + j })));
+        }
+        out = append(out["ops"].as_array().unwrap(), Some(&head), &branch);
+        lens.push(7 - out["refused"].as_array().unwrap().len());
+    }
+    // The first four branches to arrive may grow; later ones (admitted by forking earlier) stop at 3.
+    assert_eq!(lens, vec![7, 7, 7, 7, 3, 3, 3]);
+
+    // M2. A re-signed genesis sent first to an empty host doesn't lock out the owner's operations.
+    let q = person();
+    let q_actor = ok(json!({ "op": "identity.actorId", "genesis": q.genesis })).as_str().unwrap().to_string();
+    let alias = ok(json!({ "op": "identity.genesis", "account": q.account, "params": {
+        "recovery": q.genesis["body"]["recovery"], "handles": q.genesis["body"]["handles"], "hosts": q.genesis["body"]["hosts"], "now": T0 } }));
+    assert_ne!(id_of(&alias), id_of(&q.genesis));
+    let h2 = next(&q.account, &q.genesis, json!({ "window": 48 }));
+    let out = ok(json!({ "op": "identity.hostAppend", "stored": [], "incoming": [alias, q.genesis, h2], "actor": q_actor }));
+    assert_eq!(out["head"], id_of(&h2).as_str());
+    assert_eq!(out["refused"], json!([]));
+    // Stored order is checked: a log host_append didn't produce is refused, not silently trimmed.
+    let mut reordered = out["ops"].as_array().unwrap().clone();
+    reordered.remove(0);
+    reordered.push(ok(json!({ "op": "createAccount" })));
+    assert!(raw(json!({ "op": "identity.hostAppend", "stored": reordered, "incoming": [], "actor": q_actor })).is_err());
+}
+
+/// A host that already follows the owner refuses the thief's sibling but notices it, so it can
+/// receipt it and count as a witness to the takeover.
+#[test]
+fn hosts_notice_refused_takeovers() {
+    let p = person();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    let h2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 48 }, "now": T0 + H }));
+    let (stolen, _) = takeover(&p);
+    let out = ok(json!({ "op": "identity.hostAppend", "stored": [], "incoming": [p.genesis, h2, stolen], "actor": actor }));
+    assert_eq!(out["noticed"], json!([{ "op": id_of(&stolen), "prev": id_of(&p.genesis) }]));
+    let mut forged = stolen.clone();
+    forged["body"]["window"] = json!(99);
+    let out = ok(json!({ "op": "identity.hostAppend", "stored": out["ops"], "head": out["head"], "incoming": [forged], "actor": actor }));
+    assert_eq!(out["noticed"], json!([]), "only valid operations are noticed");
 }

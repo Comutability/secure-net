@@ -217,7 +217,7 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
             }
             "identity.hostAppend" => {
                 let h = idl::host_append(list(req, "stored"), req["head"].as_str(), list(req, "incoming"), s(req, "actor"))?;
-                json!({ "ops": h.ops, "head": h.head, "refused": h.refused })
+                json!({ "ops": h.ops, "head": h.head, "refused": h.refused, "noticed": h.noticed })
             }
             "identity.actorDocument" => idl::actor_document(&key(req, "account")?, &req["resolved"], &req["params"])?,
             "identity.verifyActor" => idl::verify_actor_document(&req["record"], &req["resolved"])?,

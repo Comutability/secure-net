@@ -23,10 +23,9 @@ pub const RECEIPT: &str = "actor.receipt";
 const HOUR_MS: i64 = 3_600_000;
 /// How deep a log may grow (its highest seq), and how many operations a receiver keeps.
 const MAX_OPS: usize = 1000;
-/// The most operations a receiver will look at before pruning; more is refused outright.
 /// The most distinct, well-formed operations a receiver checks; it reads at most `MAX_RAW` entries.
 const MAX_INPUT: usize = 5_000;
-const MAX_RAW: usize = 100_000;
+const MAX_RAW: usize = 20_000;
 const LINK_TYPES: [&str; 4] = ["activitypub", "atproto", "web", "secure-net"];
 const OP_FIELDS: [&str; 12] = ["v", "prev", "seq", "account", "recovery", "window", "handles", "hosts", "links", "issued", "end", "from"];
 /// Priority of the account key: lower than every recovery key (recovery key `i` has priority `i`).
@@ -236,7 +235,7 @@ pub fn verify_log(ops: &[Value]) -> Result<Log> {
 /// Check a log for the actor `expect` (if given). Operations that don't check out are left out
 /// (`Log::dropped`) rather than making the whole log unreadable, so one bad source can't poison a
 /// receiver that merges what several hosts serve. Nothing valid is ever pruned: limits on size are
-/// the hosts' job (`host_append`), and a receiver refuses only more than 20,000 operations.
+/// the hosts' job (`host_append`); a receiver refuses more than 5,000 distinct operations.
 pub fn verify_log_for(ops: &[Value], expect: Option<&str>) -> Result<Log> {
     if ops.is_empty() || ops.len() > MAX_RAW {
         return Err(err("BAD_LOG", format!("At most {MAX_RAW} entries")));
@@ -308,6 +307,14 @@ impl Log {
         if self.nodes.contains_key(id) || self.aliases.contains_key(id) {
             return Ok(());
         }
+        let (prev, priority, signer) = self.check(op)?;
+        self.nodes.get_mut(&prev).ok_or("its prev isn't in the log")?.children.push(id.to_string());
+        self.nodes.insert(id.to_string(), Node { record: op.clone(), parent: Some(prev), priority, signer, children: vec![] });
+        Ok(())
+    }
+
+    /// Whether `op` would attach: its parent, signer priority and signer key.
+    fn check(&self, op: &Value) -> std::result::Result<(String, i64, String), &'static str> {
         let raw = op["body"]["prev"].as_str().ok_or("a second genesis")?;
         let prev = self.aliases.get(raw).cloned().unwrap_or_else(|| raw.to_string());
         let pb = self.nodes.get(&prev).ok_or("its prev isn't in the log")?.record["body"].clone();
@@ -329,17 +336,21 @@ impl Log {
         }
         verify(op, |k| keys.get(k).cloned(), Some(&[OPERATION])).map_err(|_| "bad signature")?;
         let signer = if priority == ACCOUNT { pb["account"].as_str() } else { pb["recovery"][priority as usize].as_str() }.unwrap_or_default().to_string();
-        self.nodes.get_mut(&prev).ok_or("its prev isn't in the log")?.children.push(id.to_string());
-        self.nodes.insert(id.to_string(), Node { record: op.clone(), parent: Some(prev), priority, signer, children: vec![] });
-        Ok(())
+        Ok((prev, priority, signer))
     }
 }
 
 /// Hosts: at most this many recovery branches, unless a new one forks from an earlier point than
 /// all of them (only someone holding a recovery key from before a takeover can do that).
 const MAX_RECOVERY_BRANCHES: usize = 4;
-/// Hosts: a recovery branch is a chain of at most this many operations until the host follows it.
+/// Hosts: the first four branches to arrive may grow to this many operations before the host
+/// follows them; a branch admitted because it forks earlier than all of them, to
+/// `MAX_LATE_BRANCH_LEN` (room for a recovery and two more). So a host holds at most
+/// 1,000 + 4 x 32 + 996 x 3 operations (under 4,200), whatever order branches arrive in.
 const MAX_BRANCH_LEN: usize = 32;
+const MAX_LATE_BRANCH_LEN: usize = 3;
+/// Hosts: at most this many incoming operations per call.
+const MAX_INCOMING: usize = 1000;
 
 /// What a host holds after `host_append`.
 pub struct Hosted {
@@ -349,12 +360,17 @@ pub struct Hosted {
     pub head: String,
     /// Record ids refused (empty strings for operations too malformed to have one).
     pub refused: Vec<String>,
+    /// Valid operations refused at a point of the main chain, at most one per point in this call,
+    /// as `{ op, prev }`. The host signs receipts for these too (keeping one per point), so it can
+    /// witness a takeover it refused.
+    pub noticed: Vec<Value>,
 }
 
 impl Log {
     /// Rebuild a node from a host's own storage, already checked when it was accepted.
     fn attach_trusted(&mut self, id: &str, op: &Value) -> bool {
-        let Some(prev) = op["body"]["prev"].as_str().map(str::to_string) else { return false };
+        let Some(raw) = op["body"]["prev"].as_str() else { return false };
+        let prev = self.canon(raw).to_string();
         let Some(parent) = self.nodes.get(&prev) else { return false };
         let pb = parent.record["body"].clone();
         let Some(priority) = signer_priority(op, &pb) else { return false };
@@ -369,42 +385,70 @@ impl Log {
     fn seq_of(&self, id: &str) -> i64 {
         safe_int(&self.nodes[id].record["body"]["seq"]).unwrap_or(0)
     }
+
+    /// Another valid spelling of this log's genesis (the same body, signed again).
+    fn is_genesis_twin(&self, op: &Value) -> bool {
+        let g = &self.nodes[&self.genesis].record;
+        op["body"]["prev"].is_null() && op["body"] == g["body"] && {
+            let account = g["body"]["account"].as_str().unwrap_or_default().to_string();
+            key_id(&account).is_ok_and(|kid| verify(op, |k| (k == kid).then(|| account.clone()), Some(&[OPERATION])).is_ok())
+        }
+    }
 }
 
 /// Hosts (SNIP-0013 "Size"): add `incoming` operations, in arrival order, to the `stored` log of
-/// `actor`, whose main chain ends at `head` (the genesis if `None`). Nothing stored is ever removed
-/// or judged again. An operation is kept only if it is valid and:
+/// `actor`, whose main chain ends at `head` (the genesis if `None`). `stored` must be an earlier
+/// `Hosted::ops`; it is trusted, not judged again, and nothing in it is ever removed. An operation
+/// is kept only if it is valid and:
 ///
 /// - **extends the head**: it becomes the new head (first come, first kept: a second child of an
 ///   old point on the main chain is refused, so equivocation can't grow the log);
 /// - **starts a recovery branch**: signed by a recovery key its parent names, forking from the main
 ///   chain at a point with no recovery branch yet, while there are fewer than four such branches or
 ///   it forks earlier than all of them; or
-/// - **extends a recovery branch**: added to its tip while the branch has fewer than 32 operations.
+/// - **extends a recovery branch**: added to its tip while the branch is short enough (32 for the
+///   four branches that fork earliest, 3 for any other).
 ///
-/// So a host holds at most 1,000 operations on its main chain plus a few short recovery branches,
-/// whatever anyone sends; and a recovery from before a takeover always has room. A host moves its
-/// head onto a recovery branch only when its app decides to (`resolve`, or the person's decision),
-/// by passing that branch's tip as `head`; the branch then becomes its main chain.
+/// Another spelling of the genesis is kept only when an operation that is kept hangs off it, so
+/// a re-signed genesis can't lock a new host out of the owner's log, nor grow it.
+///
+/// A host moves its head onto a recovery branch only when its app decides to (`resolve`, or the
+/// person's decision), by passing that branch's tip as `head`; the branch is then its main chain.
 pub fn host_append(stored: &[Value], head: Option<&str>, incoming: &[Value], actor: &str) -> Result<Hosted> {
+    if incoming.len() > MAX_INCOMING {
+        return Err(err("BAD_INPUT", format!("At most {MAX_INCOMING} operations at a time")));
+    }
     let mut log: Option<Log> = None;
     let mut ops = vec![];
-    for op in stored {
-        let Some(id) = well_formed(op) else { continue };
-        match log.as_mut() {
-            None if op["body"]["prev"].is_null() => {
+    // Rebuild from storage, shallowest first (a stable sort keeps arrival order within a depth).
+    let mut order: Vec<&Value> = stored.iter().collect();
+    order.sort_by_key(|op| safe_int(&op["body"]["seq"]).unwrap_or(0));
+    for op in order {
+        let id = well_formed(op).ok_or_else(|| err("BAD_INPUT", "The stored log holds a malformed operation"))?;
+        let attached = match log.as_mut() {
+            None => {
                 log = Some(start(&BTreeMap::from([(id, op)]), Some(actor))?);
-                ops.push(op.clone());
+                true
             }
-            Some(l) => {
-                if l.attach_trusted(&id, op) {
-                    ops.push(op.clone());
+            Some(l) if op["body"]["prev"].is_null() => {
+                let twin = l.is_genesis_twin(op);
+                if twin {
+                    l.aliases.insert(id, l.genesis.clone());
+                    l.alias_records.push(op.clone());
                 }
+                twin
             }
-            None => {}
+            Some(l) => l.attach_trusted(&id, op),
+        };
+        if !attached {
+            return Err(err("BAD_INPUT", "The stored log isn't one host_append returned"));
         }
     }
+    ops.extend(stored.iter().cloned());
+    // Arrival order, for telling the first four branches from later ones.
+    let mut arrived: HashMap<String, usize> = stored.iter().enumerate().filter_map(|(i, op)| well_formed(op).map(|id| (id, i))).collect();
     let mut refused = vec![];
+    let mut noticed: Vec<Value> = vec![];
     let mut rest = incoming.iter();
     if log.is_none() {
         // The first valid genesis for this actor to arrive.
@@ -419,7 +463,7 @@ pub fn host_append(stored: &[Value], head: Option<&str>, incoming: &[Value], act
         }
     }
     let Some(mut log) = log else { return Err(err("BAD_LOG", "No genesis for this identity")) };
-    let mut head = head.map(str::to_string).unwrap_or_else(|| log.genesis.clone());
+    let mut head = head.map(|h| log.canon(h).to_string()).unwrap_or_else(|| log.genesis.clone());
     if !log.nodes.contains_key(&head) {
         return Err(err("BAD_INPUT", "The head isn't in the stored log"));
     }
@@ -429,26 +473,31 @@ pub fn host_append(stored: &[Value], head: Option<&str>, incoming: &[Value], act
         c = log.nodes[&id].parent.clone();
         main.insert(id);
     }
+    // Genesis spellings in this batch, kept only if something kept hangs off them.
+    let twins: HashMap<String, &Value> = incoming.iter().filter(|op| log.is_genesis_twin(op)).filter_map(|op| well_formed(op).map(|id| (id, op))).filter(|(id, _)| !log.contains(id)).collect();
     for op in rest {
         let Some(id) = well_formed(op) else {
             refused.push(String::new());
             continue;
         };
-        if log.nodes.contains_key(&id) {
+        if log.contains(&id) || twins.contains_key(&id) {
             continue;
         }
-        let Some(prev) = op["body"]["prev"].as_str().map(str::to_string).filter(|p| log.nodes.contains_key(p)) else {
+        let raw = op["body"]["prev"].as_str().unwrap_or_default().to_string();
+        let new_twin = twins.get(&raw).copied();
+        let prev = if new_twin.is_some() { log.genesis.clone() } else { log.canon(&raw).to_string() };
+        if !log.nodes.contains_key(&prev) {
             refused.push(id);
             continue;
-        };
+        }
         let priority = signer_priority(op, &log.nodes[&prev].record["body"]);
         let recovery = priority.is_some_and(|p| p < ACCOUNT);
+        let forks: Vec<String> = main.iter().filter(|m| log.nodes[*m].children.iter().any(|ch| !main.contains(ch) && log.nodes[ch].priority < ACCOUNT)).cloned().collect();
         let kind = if prev == head {
             Some("extend")
         } else if main.contains(&prev) {
             // A new recovery branch.
-            let forks: Vec<&String> = main.iter().filter(|m| log.nodes[*m].children.iter().any(|ch| !main.contains(ch) && log.nodes[ch].priority < ACCOUNT)).collect();
-            let free_here = !forks.contains(&&prev);
+            let free_here = !forks.contains(&prev);
             let earliest = forks.iter().map(|f| log.seq_of(f)).min().unwrap_or(i64::MAX);
             (recovery && free_here && (forks.len() < MAX_RECOVERY_BRANCHES || log.seq_of(&prev) < earliest)).then_some("branch")
         } else {
@@ -457,20 +506,47 @@ pub fn host_append(stored: &[Value], head: Option<&str>, incoming: &[Value], act
             while let Some(p) = log.nodes[&root].parent.clone().filter(|p| !main.contains(p)) {
                 root = p;
             }
-            let ok = log.nodes[&prev].children.is_empty() && log.nodes[&root].priority < ACCOUNT && log.subtree(&root).len() < MAX_BRANCH_LEN;
+            // Branch roots off the main chain, in arrival order: the first four get the long limit.
+            let mut roots: Vec<(usize, String)> = main
+                .iter()
+                .flat_map(|m| log.nodes[m].children.iter().filter(|ch| !main.contains(*ch) && log.nodes[*ch].priority < ACCOUNT))
+                .map(|ch| (arrived.get(ch).copied().unwrap_or(usize::MAX), ch.clone()))
+                .collect();
+            roots.sort();
+            let early = roots.iter().take(MAX_RECOVERY_BRANCHES).any(|(_, r)| *r == root);
+            let limit = if early { MAX_BRANCH_LEN } else { MAX_LATE_BRANCH_LEN };
+            let ok = log.nodes[&prev].children.is_empty() && log.nodes[&root].priority < ACCOUNT && log.subtree(&root).len() < limit;
             ok.then_some("tip")
         };
-        if kind.is_none() || log.add(&id, op).is_err() {
+        if kind.is_none() {
+            if main.contains(&prev) && !noticed.iter().any(|n| n["prev"] == prev.as_str()) && log.check(op).is_ok() {
+                noticed.push(json!({ "op": id, "prev": prev }));
+            }
             refused.push(id);
             continue;
         }
+        if new_twin.is_some() {
+            log.aliases.insert(raw.clone(), log.genesis.clone());
+        }
+        if log.add(&id, op).is_err() {
+            if new_twin.is_some() {
+                log.aliases.remove(&raw);
+            }
+            refused.push(id);
+            continue;
+        }
+        if let Some(t) = new_twin {
+            log.alias_records.push(t.clone());
+            ops.push(t.clone());
+        }
+        arrived.insert(id.clone(), ops.len());
         if kind == Some("extend") {
             main.insert(id.clone());
             head = id;
         }
         ops.push(op.clone());
     }
-    Ok(Hosted { ops, head, refused })
+    Ok(Hosted { ops, head, refused, noticed })
 }
 
 impl Log {
