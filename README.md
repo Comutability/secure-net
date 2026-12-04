@@ -103,6 +103,11 @@ release commits instead: v0.6.0 to `2cef8e8` (the Rust port followed it, and shi
 v0.7.0 to `e3b1450` (draft SNIP-0007 code followed it, and shipped as 0.8.0). Some documentation
 also landed after 0.3.1 and 0.4.0 without a new number, and is in those tags.
 
+0.11.0 adds experimental, unreviewed reference code for draft SNIP-0013 (identity logs): stable
+version 2 actor ids, account and recovery keys the person holds, recovery decided by each app from
+sites' first-seen receipts, version 2 actor documents and sign-in, handles checked both ways, and
+WebFinger answers (`identity.*` operations). SNIP-0013 is not accepted.
+
 0.10.0 adds **Sign in with Secure Net** (`signin/`), an experimental, unreviewed kit for adding
 one-click sign-in and sign-up with a Secure Net identity to any site, and for letting a site's own
 members sign in elsewhere. It uses the SNIP-0012 reference code and needs no other dependency; see

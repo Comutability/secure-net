@@ -1,0 +1,204 @@
+//! Draft SNIP-0013 through the JSON API: identity logs, stable ids, recovery decided from receipts,
+//! version 2 actor documents, sign-in, handles checked both ways and WebFinger.
+use secure_net_core::api::call;
+use serde_json::{json, Value};
+
+const T0: i64 = 1_800_000_000_000;
+const H: i64 = 3_600_000;
+const HOSTS: [&str; 3] = ["a.example", "b.example", "c.example"];
+
+fn ask(req: Value) -> Result<Value, String> {
+    call(&req).map_err(|e| format!("{}: {}", e.code, e.message))
+}
+fn ok(req: Value) -> Value {
+    ask(req).unwrap()
+}
+fn id_of(record: &Value) -> String {
+    ok(json!({ "op": "recordId", "record": record })).as_str().unwrap().to_string()
+}
+
+struct Person {
+    account: Value,
+    recovery: Value,
+    genesis: Value,
+}
+
+fn person() -> Person {
+    let account = ok(json!({ "op": "createAccount" }));
+    let recovery = ok(json!({ "op": "createAccount" }));
+    let genesis = ok(json!({ "op": "identity.genesis", "account": account, "params": {
+        "recovery": [recovery["publicKey"]], "handles": ["alex@a.example", "alex@alex.example"], "hosts": HOSTS, "now": T0 } }));
+    Person { account, recovery, genesis }
+}
+
+struct Sites(Vec<Value>);
+impl Sites {
+    fn new() -> Self {
+        Sites(HOSTS.iter().map(|_| ok(json!({ "op": "createAccount" }))).collect())
+    }
+    fn keys(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        for (h, k) in HOSTS.iter().zip(&self.0) {
+            m.insert(h.to_string(), k["publicKey"].clone());
+        }
+        Value::Object(m)
+    }
+    /// Receipts from the first `n` sites for `op`, seen at `at[i]`.
+    fn receipts(&self, actor: &str, op: &str, at: &[i64]) -> Vec<Value> {
+        at.iter().enumerate().map(|(i, t)| ok(json!({ "op": "identity.receipt", "siteKey": self.0[i], "site": HOSTS[i], "actor": actor, "operation": op, "seen": t }))).collect()
+    }
+}
+
+fn resolve(ops: &[&Value], receipts: &[Value], sites: &Sites, extra: Value) -> Value {
+    let mut req = json!({ "op": "identity.resolve", "ops": ops, "receipts": receipts, "siteKeys": sites.keys() });
+    for (k, v) in extra.as_object().unwrap() {
+        req[k] = v.clone();
+    }
+    ok(req)
+}
+
+#[test]
+fn a_log_gives_a_stable_id_while_keys_change() {
+    let p = person();
+    let sites = Sites::new();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    let new_account = ok(json!({ "op": "createAccount" }));
+    let op2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "account": new_account["publicKey"] }, "now": T0 + H }));
+    let r = resolve(&[&p.genesis, &op2], &[], &sites, json!({}));
+    assert_eq!(r["status"], "ok");
+    assert_eq!(r["actor"], actor.as_str());
+    assert_eq!(r["head"], id_of(&op2).as_str());
+    assert_eq!(r["state"]["account"], new_account["publicKey"]);
+    // The old account key no longer signs: only the keys op2 names do.
+    assert!(ask(json!({ "op": "identity.next", "signer": p.account, "prev": op2, "changes": {}, "now": T0 + 2 * H })).is_err());
+}
+
+#[test]
+fn version_2_documents_sign_in_handles_and_webfinger() {
+    let p = person();
+    let sites = Sites::new();
+    let device = ok(json!({ "op": "createDevice" }));
+    let devices = ok(json!({ "op": "signDeviceList", "account": p.account, "devices": [{ "kid": device["kid"], "sign": device["sign"]["publicKey"], "dh": device["dh"]["pk"] }], "seq": 1, "now": T0 }));
+    let r = resolve(&[&p.genesis], &[], &sites, json!({}));
+    let doc = ok(json!({ "op": "identity.actorDocument", "account": p.account, "resolved": r, "params": { "devices": devices, "now": T0, "name": "Alex" } }));
+    let body = ok(json!({ "op": "identity.verifyActor", "record": doc, "resolved": r }));
+    assert_eq!(body["handle"], "alex@a.example");
+    assert_eq!(body["v"], 2);
+
+    let ch = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY";
+    let rec = ok(json!({ "op": "social.signInRecord", "device": device, "actor": r["actor"], "audience": "https://cards.example", "challenge": ch, "now": T0 }));
+    let signed_in = ok(json!({ "op": "identity.verifySignIn", "record": rec, "actorRecord": doc, "resolved": r, "audience": "https://cards.example", "challenge": ch, "now": T0 + 60_000 }));
+    assert_eq!(signed_in["handle"], "alex@a.example");
+    assert!(ask(json!({ "op": "identity.verifySignIn", "record": rec, "actorRecord": doc, "resolved": r, "audience": "https://evil.example", "challenge": ch, "now": T0 })).is_err());
+
+    // Handles count only both ways: the domain points here, and the log lists the handle.
+    assert_eq!(ok(json!({ "op": "identity.handleCheck", "handle": "alex@alex.example", "pointer": { "actor": r["actor"] }, "resolved": r }))["ok"], true);
+    assert_eq!(ok(json!({ "op": "identity.handleCheck", "handle": "alex@alex.example", "pointer": { "actor": "AAAAAAAAAAAAAAAAAAAAAA" }, "resolved": r }))["ok"], false);
+    assert_eq!(ok(json!({ "op": "identity.handleCheck", "handle": "sam@alex.example", "pointer": { "actor": r["actor"] }, "resolved": r }))["ok"], false);
+
+    let wf = ok(json!({ "op": "identity.webfinger", "handle": "alex@a.example", "actorUrl": "https://a.example/.well-known/commonveil/actor?handle=alex" }));
+    assert_eq!(wf["subject"], "acct:alex@a.example");
+    assert_eq!(wf["links"].as_array().unwrap().len(), 1, "no ActivityPub link without a bridge");
+
+    // A document naming a different log head is refused.
+    let new_account = ok(json!({ "op": "createAccount" }));
+    let op2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "account": new_account["publicKey"] }, "now": T0 + H }));
+    let r2 = resolve(&[&p.genesis, &op2], &[], &sites, json!({}));
+    assert!(ask(json!({ "op": "identity.verifyActor", "record": doc, "resolved": r2 })).is_err());
+}
+
+/// The attacker steals the account key and replaces it; the owner recovers from genesis.
+fn takeover(p: &Person) -> (Value, Value) {
+    let attacker = ok(json!({ "op": "createAccount" }));
+    let stolen = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "account": attacker["publicKey"], "recovery": [] }, "now": T0 + H }));
+    let fresh = ok(json!({ "op": "createAccount" }));
+    let recovery = ok(json!({ "op": "identity.next", "signer": p.recovery, "prev": p.genesis, "changes": { "account": fresh["publicKey"] }, "now": T0 + 11 * H }));
+    (stolen, recovery)
+}
+
+#[test]
+fn recovery_within_the_window_replaces_a_takeover() {
+    let p = person();
+    let sites = Sites::new();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    let (stolen, recovery) = takeover(&p);
+    let (s, r) = (id_of(&stolen), id_of(&recovery));
+    let seen_s = [T0 + H, T0 + H + 1000, T0 + H + 5000];
+    let seen_r = [T0 + 11 * H, T0 + 11 * H + 2000, T0 + 12 * H];
+    let receipts: Vec<Value> = [sites.receipts(&actor, &s, &seen_s), sites.receipts(&actor, &r, &seen_r)].concat();
+
+    // Even a receiver that had pinned the attacker's head follows the recovery, and re-pins.
+    let out = resolve(&[&p.genesis, &stolen, &recovery], &receipts, &sites, json!({ "pinned": s }));
+    assert_eq!(out["status"], "recovered");
+    assert_eq!(out["head"], r.as_str());
+
+    // Too few independent sites: the person decides; nothing is automatic.
+    let two: Vec<Value> = [sites.receipts(&actor, &s, &seen_s[..2]), sites.receipts(&actor, &r, &seen_r[..2])].concat();
+    let manual = resolve(&[&p.genesis, &stolen, &recovery], &two, &sites, json!({}));
+    assert_eq!(manual["status"], "manual");
+    assert!(manual["head"].is_null());
+    assert_eq!(manual["candidates"].as_array().unwrap().len(), 2);
+    // ...keeping what it had pinned, or following the person's choice.
+    assert_eq!(resolve(&[&p.genesis, &stolen, &recovery], &two, &sites, json!({ "pinned": s }))["head"], s.as_str());
+    assert_eq!(resolve(&[&p.genesis, &stolen, &recovery], &two, &sites, json!({ "pinned": s, "choice": r }))["head"], r.as_str());
+}
+
+#[test]
+fn late_or_disputed_recoveries_go_to_the_person() {
+    let p = person();
+    let sites = Sites::new();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    let (stolen, recovery) = takeover(&p);
+    let (s, r) = (id_of(&stolen), id_of(&recovery));
+    // One site saw the takeover 80 hours before the recovery (window 72): manual, whatever the median.
+    let receipts: Vec<Value> = [sites.receipts(&actor, &s, &[T0 + H, T0 + 5 * H, T0 + 5 * H]), sites.receipts(&actor, &r, &[T0 + 81 * H, T0 + 15 * H, T0 + 15 * H])].concat();
+    let out = resolve(&[&p.genesis, &stolen, &recovery], &receipts, &sites, json!({}));
+    assert_eq!(out["status"], "manual");
+
+    // A site that signs two different times for one operation is left out, and named.
+    let mut lying = [sites.receipts(&actor, &s, &[T0 + H, T0 + H, T0 + H]), sites.receipts(&actor, &r, &[T0 + 2 * H, T0 + 2 * H, T0 + 2 * H])].concat();
+    lying.extend(sites.receipts(&actor, &s, &[T0 - 500 * H]));
+    let out = resolve(&[&p.genesis, &stolen, &recovery], &lying, &sites, json!({}));
+    assert_eq!(out["inconsistentSites"], json!(["a.example"]));
+    assert_eq!(out["status"], "manual", "two honest sites left: not enough");
+
+    // Receipts signed by a key that isn't the site's are ignored.
+    let impostor = ok(json!({ "op": "createAccount" }));
+    let fake = ok(json!({ "op": "identity.receipt", "siteKey": impostor, "site": "a.example", "actor": actor, "operation": s, "seen": T0 }));
+    let out = resolve(&[&p.genesis, &stolen, &recovery], &[fake], &sites, json!({}));
+    assert_eq!(out["status"], "manual");
+}
+
+#[test]
+fn forged_broken_and_rolled_back_logs_are_refused() {
+    let p = person();
+    let sites = Sites::new();
+    let stranger = ok(json!({ "op": "createAccount" }));
+    // Signed by a key the previous operation doesn't name.
+    assert!(ask(json!({ "op": "identity.next", "signer": stranger, "prev": p.genesis, "changes": {}, "now": T0 })).is_err());
+    let mut forged = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": {}, "now": T0 + H }));
+    forged["body"]["hosts"] = json!(["evil.example"]);
+    assert!(ask(json!({ "op": "identity.resolve", "ops": [p.genesis, forged], "siteKeys": sites.keys() })).is_err());
+    // Two geneses, or a missing link.
+    let other = person();
+    assert!(ask(json!({ "op": "identity.resolve", "ops": [p.genesis, other.genesis], "siteKeys": sites.keys() })).is_err());
+    let op2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": {}, "now": T0 + H }));
+    let op3 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": op2, "changes": {}, "now": T0 + 2 * H }));
+    assert!(ask(json!({ "op": "identity.resolve", "ops": [p.genesis, op3], "siteKeys": sites.keys() })).is_err());
+    // A site serving an older log than the pinned head: refused.
+    let out = resolve(&[&p.genesis, &op2], &[], &sites, json!({ "pinned": id_of(&op3) }));
+    assert_eq!(out["status"], "refused");
+    // Two branches both signed by the account key (equivocation): the person decides.
+    let alt = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 96 }, "now": T0 + H }));
+    let out = resolve(&[&p.genesis, &op2, &alt], &[], &sites, json!({}));
+    assert_eq!(out["status"], "manual");
+    // Shape rules: classical keys, too many hosts, a bad window.
+    for params in [json!({ "handles": ["x@a.example"], "hosts": ["a.example"], "window": 10, "now": T0 }), json!({ "handles": ["x@a.example"], "hosts": ["a.example", "b.example", "c.example", "d.example"], "now": T0 })] {
+        assert!(ask(json!({ "op": "identity.genesis", "account": p.account, "params": params })).is_err());
+    }
+    // A classical-only account key is refused anywhere in a log.
+    let mut classical = p.genesis.clone();
+    let ed_half = p.genesis["body"]["account"].as_str().unwrap().split('.').next().unwrap().to_string();
+    classical["body"]["account"] = json!(ed_half);
+    assert!(ask(json!({ "op": "identity.resolve", "ops": [classical], "siteKeys": sites.keys() })).is_err());
+}

@@ -1,6 +1,6 @@
 {
   "about": "The registries of the Commonveil Protocol (CVP-000, section 7). Normative. Changed only by a SNIP, in the same pull request as the part text and code. rust/secure-net-tools checks the reference code against this file and writes spec/REGISTRIES.md and the index in spec/README.md from it.",
-  "release": "0.10.0",
+  "release": "0.11.0",
   "partStatuses": [
     "Reserved",
     "Draft",
@@ -545,6 +545,18 @@
       "name": "actor.document",
       "part": "CVP-017",
       "status": "active"
+    },
+    {
+      "name": "actor.operation",
+      "part": "CVP-017",
+      "status": "active",
+      "note": "Provisional SNIP-0013 draft (experimental, not accepted): a signed entry in an actor's identity log"
+    },
+    {
+      "name": "actor.receipt",
+      "part": "CVP-017",
+      "status": "active",
+      "note": "Provisional SNIP-0013 draft (experimental, not accepted): a site's signed record of when it first saw an identity-log operation"
     },
     {
       "name": "auth.sign-in",
@@ -1263,6 +1275,12 @@
       "label": "secure-net/transfer.recipient-possession/v1/verifier",
       "use": "Experimental SNIP-0007: what a destination stores for the expected possession answer (SHA-256 of this label, a newline and the answer), so stored state is never itself an answer",
       "part": "CVP-001",
+      "status": "active"
+    },
+    {
+      "label": "secure-net/actor-id/v2",
+      "use": "version 2 actor id: the first 22 base64url characters of SHA-256 of this label, a newline and the canonical genesis body (provisional SNIP-0013 draft)",
+      "part": "CVP-017",
       "status": "active"
     }
   ],

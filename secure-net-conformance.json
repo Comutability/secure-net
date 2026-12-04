@@ -1,9 +1,9 @@
 {
   "implementation": "Secure Net (reference implementation, Rust)",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "source": "https://github.com/Comutability/secure-net",
   "licence": "AGPL-3.0-only",
-  "release": "0.10.0",
+  "release": "0.11.0",
   "profiles": [
     "core",
     "messaging",
