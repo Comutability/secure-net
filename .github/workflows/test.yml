@@ -47,3 +47,16 @@ jobs:
           cargo run --manifest-path rust/Cargo.toml --locked -p secure-net-tools -- package
           node -e 'const m = require("./pkg/node/secure_net_wasm.js"); const r = JSON.parse(m.call(JSON.stringify({ op: "canonical", value: { b: 1, a: 2 } }))); if (r.ok !== "{\"a\":2,\"b\":1}") process.exit(1); console.log("pkg/node", m.version(), "ok")'
           npm pack --dry-run --ignore-scripts
+      - name: Keep the package, with its checksum, for sites that vendor the WebAssembly build
+        run: |
+          npm pack --ignore-scripts
+          sha256sum comutability-secure-net-*.tgz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: secure-net-wasm-package
+          path: |
+            comutability-secure-net-*.tgz
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 90
