@@ -192,10 +192,10 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
             "social.activityDigest" => json!(act::activity_digest(&req["record"])?),
             // Draft SNIP-0012 (experimental).
             "social.signInRecord" => fed::sign_in_record(&device("device")?, s(req, "actor"), s(req, "audience"), s(req, "challenge"), now()?)?,
-            "social.verifySignIn" => fed::verify_sign_in(&req["record"], &req["actorRecord"], s(req, "audience"), s(req, "challenge"), crate::js::safe_int(&req["minSeq"]).filter(|n| *n >= 1).ok_or_else(|| Error::new("BAD_INPUT", "minSeq: the sequence number pinned when the challenge started"))?, now()?)?,
+            "social.verifySignIn" => fed::verify_sign_in(&req["record"], &req["actorRecord"], s(req, "actorId"), s(req, "audience"), s(req, "challenge"), crate::js::safe_int(&req["minSeq"]).filter(|n| *n >= 1).ok_or_else(|| Error::new("BAD_INPUT", "minSeq: the sequence number pinned when the challenge started"))?, now()?)?,
             "social.deliveryClass" => json!(fed::delivery_class(&req["envelope"])?),
             "social.policyProblems" => json!(fed::policy_problems(&req["policy"])),
-            "social.policyDecision" => fed::policy_decision(&req["policy"], req["host"].as_str(), s(req, "purpose"), s(req, "class"), req["withdrawalOfAccepted"] == true)?,
+            "social.policyDecision" => fed::policy_decision(&req["policy"], match &req["host"] { Value::Null => None, Value::String(h) => Some(h.as_str()), _ => return Err(Error::new("BAD_INPUT", "host must be a string, or null for sealed sending")) }, s(req, "purpose"), s(req, "class"), req["withdrawalOfAccepted"] == true)?,
             "social.lexiconProblems" => json!(lex::lexicon_problems(&req["lexicon"])),
             "social.createLexicon" => lex::create_lexicon(&key(req, "account")?, &req["body"])?,
             "social.verifyLexicon" => lex::verify_lexicon(&req["record"], &req["actorDoc"], crate::js::safe_int(&req["minRevision"]).unwrap_or(0))?,

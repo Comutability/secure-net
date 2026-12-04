@@ -45,10 +45,18 @@ pub fn sign_in_record(device: &Device, actor_id: &str, audience: &str, challenge
 }
 
 /// The relying site's check (SNIP-0012 section 2.3, step 7), against an actor document fetched
-/// again at this step. `min_seq` is the sequence number pinned when the challenge started.
-/// The caller still checks that the challenge was issued to this browser and is spent.
-pub fn verify_sign_in(record: &Value, actor_record: &Value, audience: &str, challenge: &str, min_seq: i64, now: i64) -> Result<Value> {
-    let actor = verify_actor_document(actor_record, None, None, min_seq)?;
+/// again at this step. `expected_actor` and `min_seq` are the actor id and sequence number the
+/// relying site pinned when the challenge started; both are required, so a sign-in can only
+/// complete as the identity it began as. The caller still checks that the challenge was issued
+/// to this browser and is spent.
+pub fn verify_sign_in(record: &Value, actor_record: &Value, expected_actor: &str, audience: &str, challenge: &str, min_seq: i64, now: i64) -> Result<Value> {
+    if min_seq < 1 {
+        return Err(err("BAD_INPUT", "min_seq must be the pinned sequence number (1 or more)"));
+    }
+    if expected_actor.is_empty() {
+        return Err(err("BAD_INPUT", "expected_actor must be the pinned actor id"));
+    }
+    let actor = verify_actor_document(actor_record, Some(expected_actor), None, min_seq)?;
     let b = &record["body"];
     let Some(obj) = b.as_object() else { return Err(err("BAD_MESSAGE", "Not a sign-in record")) };
     if record["kind"] != SIGN_IN || obj.len() != SIGN_IN_FIELDS.len() || !SIGN_IN_FIELDS.iter().all(|k| obj.contains_key(*k)) || b["v"] != 1 {
@@ -193,27 +201,30 @@ mod tests {
         let (device, actor, id) = setup();
         let now = 2_000_000;
         let rec = sign_in_record(&device, &id, AUD, CH, now).unwrap();
-        let ok = verify_sign_in(&rec, &actor, AUD, CH, 1, now + 1000).unwrap();
+        let ok = verify_sign_in(&rec, &actor, &id, AUD, CH, 1, now + 1000).unwrap();
         assert_eq!(ok["actor"], id.as_str());
         assert_eq!(ok["handle"], "alice@chat.example.org");
-        assert_eq!(verify_sign_in(&rec, &actor, "https://evil.example", CH, 1, now).unwrap_err().code, "UNTRUSTED");
-        assert_eq!(verify_sign_in(&rec, &actor, AUD, "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", 1, now).unwrap_err().code, "UNTRUSTED");
-        assert_eq!(verify_sign_in(&rec, &actor, AUD, CH, 1, now + SIGN_IN_SKEW_MS + 1).unwrap_err().code, "BAD_TIME");
+        assert_eq!(verify_sign_in(&rec, &actor, &id, "https://evil.example", CH, 1, now).unwrap_err().code, "UNTRUSTED");
+        assert_eq!(verify_sign_in(&rec, &actor, &id, AUD, "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", 1, now).unwrap_err().code, "UNTRUSTED");
+        assert_eq!(verify_sign_in(&rec, &actor, &id, AUD, CH, 1, now + SIGN_IN_SKEW_MS + 1).unwrap_err().code, "BAD_TIME");
         let mut tampered = rec.clone();
         tampered["body"]["issued"] = json!(now + 1);
-        assert_eq!(verify_sign_in(&tampered, &actor, AUD, CH, 1, now).unwrap_err().code, "UNTRUSTED");
+        assert_eq!(verify_sign_in(&tampered, &actor, &id, AUD, CH, 1, now).unwrap_err().code, "UNTRUSTED");
         let mut extra = rec.clone();
         extra["body"]["admin"] = json!(true);
-        assert_eq!(verify_sign_in(&extra, &actor, AUD, CH, 1, now).unwrap_err().code, "BAD_MESSAGE");
+        assert_eq!(verify_sign_in(&extra, &actor, &id, AUD, CH, 1, now).unwrap_err().code, "BAD_MESSAGE");
         // A device that isn't on the list, and another actor's document.
         let stranger = create_device();
         let rec2 = sign_in_record(&stranger, &id, AUD, CH, now).unwrap();
-        assert_eq!(verify_sign_in(&rec2, &actor, AUD, CH, 1, now).unwrap_err().code, "UNTRUSTED");
+        assert_eq!(verify_sign_in(&rec2, &actor, &id, AUD, CH, 1, now).unwrap_err().code, "UNTRUSTED");
         let (_, other_actor, _) = setup();
-        assert_eq!(verify_sign_in(&rec, &other_actor, AUD, CH, 1, now).unwrap_err().code, "UNTRUSTED");
+        assert_eq!(verify_sign_in(&rec, &other_actor, &id, AUD, CH, 1, now).unwrap_err().code, "UNTRUSTED");
         // A rolled-back actor document is refused.
-        assert!(verify_sign_in(&rec, &actor, AUD, CH, 2, now).is_err());
+        assert!(verify_sign_in(&rec, &actor, &id, AUD, CH, 2, now).is_err());
         assert_eq!(sign_in_record(&device, &id, "http://card-canvas.example", CH, now).unwrap_err().code, "BAD_INPUT");
+        // The floor and the pinned actor are required.
+        assert_eq!(verify_sign_in(&rec, &actor, &id, AUD, CH, 0, now).unwrap_err().code, "BAD_INPUT");
+        assert_eq!(verify_sign_in(&rec, &actor, "", AUD, CH, 1, now).unwrap_err().code, "BAD_INPUT");
     }
 
     #[test]
