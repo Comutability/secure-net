@@ -47,3 +47,5 @@ jobs:
           cargo run --manifest-path rust/Cargo.toml --locked -p secure-net-tools -- package
           node -e 'const m = require("./pkg/node/secure_net_wasm.js"); const r = JSON.parse(m.call(JSON.stringify({ op: "canonical", value: { b: 1, a: 2 } }))); if (r.ok !== "{\"a\":2,\"b\":1}") process.exit(1); console.log("pkg/node", m.version(), "ok")'
           npm pack --dry-run --ignore-scripts
+      - name: Sign in with Secure Net kit (whole flow against the WebAssembly package)
+        run: node --check signin/button.js && node --check signin/example/relying-site.mjs && node --test signin/test/*.test.mjs

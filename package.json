@@ -1,6 +1,6 @@
 {
   "name": "@comutability/secure-net",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Secure Net: the Commonveil Protocol. Private, end-to-end encrypted, federated communication that any app or site can use. Written in Rust; this package is its WebAssembly build.",
   "type": "module",
   "license": "AGPL-3.0-only",
@@ -15,10 +15,17 @@
     },
     "./web": "./pkg/web/secure_net_wasm.js",
     "./node": "./pkg/node/secure_net_wasm.js",
+    "./signin/relying": "./signin/relying.js",
+    "./signin/home": "./signin/home.js",
+    "./signin/button": "./signin/button.js",
+    "./signin/shared": "./signin/shared.js",
+    "./signin/memory-store": "./signin/memory-store.js",
     "./package.json": "./package.json"
   },
   "files": [
     "pkg",
+    "signin/*.js",
+    "signin/README.md",
     "spec",
     "secure-net-conformance.json",
     "README.md",

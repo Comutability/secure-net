@@ -54,7 +54,7 @@ mod manifest {
     use super::*;
 
     /// What an app copies in: the Rust crates (with the patched OpenMLS), the standard and the package.
-    pub const INCLUDE: [&str; 13] = ["package.json", "README.md", "LICENSE", "GOVERNANCE.md", "snips", "spec", "secure-net-conformance.json", "rust/Cargo.toml", "rust/Cargo.lock", "rust/README.md", "rust/secure-net-core", "rust/secure-net-wasm", "rust/vendor"];
+    pub const INCLUDE: [&str; 14] = ["package.json", "README.md", "LICENSE", "GOVERNANCE.md", "signin", "snips", "spec", "secure-net-conformance.json", "rust/Cargo.toml", "rust/Cargo.lock", "rust/README.md", "rust/secure-net-core", "rust/secure-net-wasm", "rust/vendor"];
 
     pub fn files_of(dir: &Path) -> Vec<String> {
         fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {

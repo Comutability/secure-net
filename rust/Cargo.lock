@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "secure-net-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "base64",
@@ -2787,7 +2787,7 @@ dependencies = [
 
 [[package]]
 name = "secure-net-tools"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64",
  "secure-net-core",
@@ -2797,7 +2797,7 @@ dependencies = [
 
 [[package]]
 name = "secure-net-wasm"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64",
  "secure-net-core",
