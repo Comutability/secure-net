@@ -14,7 +14,9 @@ name: Package
 # Building and testing run with read-only access and no stored credentials; only the publish
 # job can write, and it runs no project code.
 #
-# Operators: to republish, re-run Package for main's current head, not an older run. Runs share
+# Operators: to republish, re-run Package for main's current head, not an older run. To roll the
+# branch back to an earlier package, first disable this workflow (or fix main), then restore the
+# earlier commit's tree as a new commit; otherwise an in-flight run can publish over the restore. Runs share
 # one queue, and an older run re-run while the current one waits can take its place and then
 # (correctly) decline to publish a stale build.
 on:
@@ -114,5 +116,7 @@ jobs:
           # another publisher got there first, this push fails instead of overwriting it.
           if git fetch -q --depth 1 "$remote" wasm-package; then git reset -q --soft FETCH_HEAD; fi
           git add -A
+          # A retry after a lost acknowledgement finds this exact package already published.
+          if git rev-parse -q --verify HEAD >/dev/null && git diff --cached --quiet; then echo "This package is already the published one"; exit 0; fi
           git commit -q -m "WebAssembly package built from $BUILT"
           git push "$remote" HEAD:refs/heads/wasm-package
