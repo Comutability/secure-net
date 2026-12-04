@@ -6,19 +6,19 @@ name: Package
 #   holding the package, SHA256SUMS and SOURCE (the main commit it was built from). Fetch with
 #   git clone --depth 1 --branch wasm-package https://github.com/Comutability/secure-net
 #   and check SOURCE and SHA256SUMS. Builds from pull requests are never published.
-# - A published GitHub release gets the packed .tgz and its checksum attached, once.
+# - Consumers that need a particular fix should check SOURCE is that main commit or a later one:
+#   if a newer build fails to publish, the branch keeps the previous (genuine) main build.
+# - Attaching packages to GitHub releases is left for when releases are made.
 #
 # Building and testing run with read-only access and no stored credentials; only the publish
 # job can write, and it runs no project code.
 on:
   push:
     branches: [main]
-  release:
-    types: [published]
 permissions:
   contents: read
 concurrency:
-  group: package-${{ github.event_name == 'release' && format('release-{0}', github.event.release.id) || 'main' }}
+  group: package-main
   cancel-in-progress: false
 jobs:
   build:
@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v5
         with:
@@ -43,13 +43,12 @@ jobs:
           cargo test --locked --manifest-path rust/Cargo.toml
           cargo run --manifest-path rust/Cargo.toml --locked -p secure-net-tools -- package
           node -e 'const m = require("./pkg/node/secure_net_wasm.js"); const r = JSON.parse(m.call(JSON.stringify({ op: "canonical", value: { b: 1, a: 2 } }))); if (r.ok !== "{\"a\":2,\"b\":1}") process.exit(1); console.log("pkg/node", m.version(), "ok")'
-          npm pack --ignore-scripts
+          npm pack --ignore-scripts --dry-run
           mkdir -p out/tree
           cp -r pkg package.json README.md LICENSE out/tree/
           (cd out/tree && find pkg package.json README.md LICENSE -type f | sort | xargs sha256sum > SHA256SUMS)
           git rev-parse HEAD > out/tree/SOURCE
-          mv comutability-secure-net-*.tgz out/
-          (cd out && sha256sum comutability-secure-net-*.tgz > SHA256SUMS)
+          rm -f comutability-secure-net-*.tgz
       - uses: actions/upload-artifact@v4
         with:
           name: package-${{ github.run_id }}
@@ -68,13 +67,10 @@ jobs:
           name: package-${{ github.run_id }}
           path: out
       - name: Check the files are the ones built
-        run: |
-          (cd out && sha256sum -c SHA256SUMS)
-          (cd out/tree && sha256sum -c SHA256SUMS)
+        run: (cd out/tree && sha256sum -c SHA256SUMS)
       # If main moves between this check and the push, the branch can briefly hold this (older,
       # genuine main) build until the next run publishes; SOURCE always says which commit it is.
       - name: Update the wasm-package branch (only from main's current head)
-        if: github.event_name == 'push'
         env:
           TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -91,21 +87,3 @@ jobs:
           git add -A
           git commit -q -m "WebAssembly package built from $BUILT"
           git push -f "$remote" wasm-package
-      - name: Attach to the release (adds only what is missing; never replaces assets)
-        if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          # The tag must still name the commit that was built.
-          tagged=$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha)
-          [ "$tagged" = "$(cat out/tree/SOURCE)" ] || { echo "Tag $TAG now points at $tagged, not the built commit"; exit 1; }
-          have=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
-          for f in out/comutability-secure-net-*.tgz out/SHA256SUMS; do
-            name=$(basename "$f")
-            if printf '%s\n' "$have" | grep -qx "$name"; then echo "$name already attached"; else gh release upload "$TAG" "$f" --repo "$REPO"; fi
-          done
-          # Whatever is attached must be exactly this build: a mismatch needs a maintainer.
-          mkdir check && gh release download "$TAG" --repo "$REPO" --dir check --pattern 'comutability-secure-net-*.tgz' --pattern SHA256SUMS
-          cmp check/SHA256SUMS out/SHA256SUMS && (cd check && sha256sum -c SHA256SUMS)
