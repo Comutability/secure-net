@@ -31,8 +31,13 @@ fn err(code: &'static str, msg: impl Into<String>) -> Error {
     Error::new(code, msg)
 }
 
+/// A quantum-resistant public key: a 32-byte Ed25519 key and a 1,952-byte ML-DSA-65 key, base64url,
+/// joined by a full stop.
 fn hybrid(v: &Value) -> Option<&str> {
-    v.as_str().filter(|k| k.contains('.') && key_id(k).is_ok())
+    let k = v.as_str()?;
+    let (ed, pq) = k.split_once('.')?;
+    let ok = crate::bytes::from_b64u(ed).is_ok_and(|b| b.len() == 32) && crate::bytes::from_b64u(pq).is_ok_and(|b| b.len() == 1952);
+    ok.then_some(k)
 }
 
 fn record_id_ok(v: &Value) -> bool {
@@ -58,7 +63,7 @@ fn check_body(b: &Value) -> Result<()> {
         return Err(err("BAD_MESSAGE", format!("Unknown member {k}")));
     }
     let genesis = b["prev"].is_null();
-    if b["v"] != 1 || !(genesis || record_id_ok(&b["prev"])) {
+    if b["v"] != 1 || !obj.contains_key("prev") || !(genesis || record_id_ok(&b["prev"])) {
         return Err(err("BAD_MESSAGE", "Bad version or prev"));
     }
     match safe_int(&b["seq"]) {
@@ -80,7 +85,7 @@ fn check_body(b: &Value) -> Result<()> {
     }
     let Some(handles) = b["handles"].as_array().filter(|h| (1..=4).contains(&h.len())) else { return Err(err("BAD_MESSAGE", "1 to 4 handles")) };
     for h in handles {
-        if handle_of(h).as_deref() != h.as_str() {
+        if !h.as_str().is_some_and(|s| handle_of(h).as_deref() == Some(s)) {
             return Err(err("BAD_MESSAGE", "Bad handle"));
         }
     }
@@ -151,7 +156,11 @@ pub fn next(signer: &SigningKey, prev: &Value, changes: &Value, now: i64) -> Res
         }
     }
     obj.insert("prev".into(), json!(record_id(prev)?));
-    obj.insert("seq".into(), json!(safe_int(&pb["seq"]).unwrap_or(0) + 1));
+    let seq = safe_int(&pb["seq"]).unwrap_or(0) + 1;
+    if seq as usize > MAX_OPS {
+        return Err(err("BAD_INPUT", format!("A log holds at most {MAX_OPS} operations; this version can't extend it further")));
+    }
+    obj.insert("seq".into(), json!(seq));
     obj.insert("issued".into(), json!(now));
     check_body(&body)?;
     let op = sign(OPERATION, &body, signer)?;
@@ -166,6 +175,8 @@ struct Node {
     parent: Option<String>,
     /// Priority of the signer relative to the parent (genesis: the account key).
     priority: i64,
+    /// The signer's public key.
+    signer: String,
     children: Vec<String>,
 }
 
@@ -186,6 +197,12 @@ pub fn verify_log(ops: &[Value]) -> Result<Log> {
         if op["kind"] != OPERATION {
             return Err(err("BAD_LOG", "Not an identity operation"));
         }
+        // Only kind, body and one signature: anything else would change the record id unsigned.
+        let strict = op.as_object().is_some_and(|o| o.keys().all(|k| ["kind", "body", "sig"].contains(&k.as_str())))
+            && op["sig"].as_object().is_some_and(|o| o.keys().all(|k| ["kid", "alg", "value", "pq"].contains(&k.as_str())));
+        if !strict {
+            return Err(err("BAD_LOG", "An operation carries members its signature doesn't cover"));
+        }
         check_body(&op["body"])?;
         by_id.insert(record_id(op)?, op);
     }
@@ -197,7 +214,7 @@ pub fn verify_log(ops: &[Value]) -> Result<Log> {
     let account = g["body"]["account"].as_str().unwrap_or_default().to_string();
     let gkid = key_id(&account)?;
     verify(g, |k| (k == gkid).then(|| account.clone()), Some(&[OPERATION])).map_err(|e| err("UNTRUSTED", format!("Genesis: {}", e.message)))?;
-    let mut nodes = HashMap::from([(gid.clone(), Node { record: g.clone(), parent: None, priority: ACCOUNT, children: vec![] })]);
+    let mut nodes = HashMap::from([(gid.clone(), Node { record: g.clone(), parent: None, priority: ACCOUNT, signer: account.clone(), children: vec![] })]);
     let mut rest: Vec<(&String, &&Value)> = by_id.iter().filter(|(id, _)| **id != gid).collect();
     rest.sort_by_key(|(_, o)| safe_int(&o["body"]["seq"]).unwrap_or(0));
     for (id, op) in rest {
@@ -219,7 +236,8 @@ pub fn verify_log(ops: &[Value]) -> Result<Log> {
         }
         verify(op, |k| keys.get(k).cloned(), Some(&[OPERATION])).map_err(|e| err("UNTRUSTED", format!("Operation {}: {}", op["body"]["seq"], e.message)))?;
         nodes.get_mut(&prev).unwrap().children.push(id.clone());
-        nodes.insert(id.clone(), Node { record: (*op).clone(), parent: Some(prev), priority, children: vec![] });
+        let signer = if priority == ACCOUNT { pb["account"].as_str() } else { pb["recovery"][priority as usize].as_str() }.unwrap_or_default().to_string();
+        nodes.insert(id.clone(), Node { record: (*op).clone(), parent: Some(prev), priority, signer, children: vec![] });
     }
     for n in nodes.values_mut() {
         n.children.sort();
@@ -295,6 +313,16 @@ pub fn receipt_times(receipts: &[Value], site_keys: &Value, actor: &str) -> (Has
     (times, liars)
 }
 
+/// The registrable domain of a host, approximately: its last two labels, or three under common
+/// two-level public suffixes (co.uk, com.au and the like). Without the full Public Suffix List this
+/// can merge two independent sites under an unusual suffix, which only makes recovery more cautious.
+pub fn registrable_domain(host: &str) -> String {
+    const TWO_LEVEL: [&str; 12] = ["co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "com.br", "co.za"];
+    let labels: Vec<&str> = host.split('.').collect();
+    let take = if labels.len() >= 3 && TWO_LEVEL.contains(&labels[labels.len() - 2..].join(".").as_str()) { 3 } else { 2 };
+    labels[labels.len().saturating_sub(take)..].join(".")
+}
+
 enum Verdict {
     Accept,
     Manual(String),
@@ -302,8 +330,16 @@ enum Verdict {
 
 /// Section 3.2: may recovery operation `r` replace branch `b`, both children of fork point `f`?
 fn judge(log: &Log, f: &Value, r: &str, b: &str, times: &HashMap<(String, String), i64>, witnesses: &[String], notes: &mut Vec<String>) -> Verdict {
-    let rp = log.nodes[r].priority;
-    if log.subtree(b).iter().any(|id| log.nodes[id].priority <= rp) {
+    // Priorities are judged by the fork point's keys: a key added on the replaced branch ranks
+    // below every key the fork point names.
+    let at_fork = |key: &str| -> i64 {
+        if f["account"].as_str() == Some(key) {
+            return ACCOUNT;
+        }
+        f["recovery"].as_array().and_then(|r| r.iter().position(|k| k.as_str() == Some(key))).map_or(ACCOUNT + 1, |i| i as i64)
+    };
+    let rp = at_fork(&log.nodes[r].signer);
+    if log.subtree(b).iter().any(|id| at_fork(&log.nodes[id].signer) <= rp) {
         return Verdict::Manual("The replaced branch was signed by a key of equal or higher priority".into());
     }
     let window = safe_int(&f["window"]).unwrap_or(72) * HOUR_MS;
@@ -311,16 +347,20 @@ fn judge(log: &Log, f: &Value, r: &str, b: &str, times: &HashMap<(String, String
     sites.extend(witnesses.iter().cloned());
     sites.sort();
     sites.dedup();
-    let mut delays = vec![];
+    // One delay per registrable domain: several hosts of one domain are one observer. Where they
+    // disagree, the longest delay counts (the cautious choice).
+    let mut by_domain: BTreeMap<String, i64> = BTreeMap::new();
     for s in &sites {
         if let (Some(tb), Some(tr)) = (times.get(&(s.clone(), b.to_string())), times.get(&(s.clone(), r.to_string()))) {
             if tr < tb {
                 notes.push(format!("{s} reports the recovery before the operation it replaces, and is left out"));
             } else {
-                delays.push(tr - tb);
+                let d = by_domain.entry(registrable_domain(s)).or_insert(tr - tb);
+                *d = (*d).max(tr - tb);
             }
         }
     }
+    let delays: Vec<i64> = by_domain.into_values().collect();
     if delays.len() < 3 {
         return Verdict::Manual(format!("Only {} independent sites saw both operations; three are needed", delays.len()));
     }
@@ -348,6 +388,7 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
     let mut notes = vec![];
     let mut replaced: Vec<String> = vec![];
     let mut status = "ok";
+    let mut conflicts: Vec<Value> = vec![];
     let mut cur = log.genesis.clone();
     loop {
         let children = log.nodes[&cur].children.clone();
@@ -358,6 +399,7 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
             cur = children[0].clone();
             continue;
         }
+        let leaves = |c: &String| json!(log.subtree(c).into_iter().filter(|id| log.nodes[id].children.is_empty()).collect::<Vec<_>>());
         let f = log.nodes[&cur].record["body"].clone();
         let follow = |want: Option<&str>| want.and_then(|w| children.iter().find(|c| log.is_ancestor_or_self(c, w)).cloned());
         let verdict = if children.len() > 2 {
@@ -383,14 +425,16 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
         let Verdict::Manual(why) = verdict else { unreachable!() };
         notes.push(why);
         // Manual: the person's choice wins, then whatever this receiver had pinned.
+        // The conflict is always reported, even when a choice or pin decides which branch to follow.
+        let candidates: Vec<Value> = children.iter().map(leaves).collect();
+        conflicts.push(json!({ "forkPoint": cur, "candidates": candidates }));
         match follow(choice).or_else(|| follow(pinned)) {
             Some(next) => {
                 status = "manual";
                 cur = next;
             }
             None => {
-                let candidates: Vec<Value> = children.iter().map(|c| json!(log.subtree(c).into_iter().filter(|id| log.nodes[id].children.is_empty()).collect::<Vec<_>>())).collect();
-                return json!({ "actor": log.actor, "status": "manual", "head": null, "forkPoint": cur, "notes": notes, "candidates": candidates });
+                return json!({ "actor": log.actor, "status": "manual", "head": null, "forkPoint": cur, "notes": notes, "candidates": candidates, "conflicts": conflicts });
             }
         }
     }
@@ -403,7 +447,7 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
         }
     }
     let state = &log.nodes[&cur].record["body"];
-    json!({ "actor": log.actor, "status": status, "head": cur, "seq": state["seq"], "state": state, "notes": notes, "candidates": [] })
+    json!({ "actor": log.actor, "status": status, "head": cur, "seq": state["seq"], "state": state, "notes": notes, "candidates": [], "conflicts": conflicts, "ended": state["end"] == true })
 }
 
 /// A version 2 actor document for a resolved log head. `p`: `{ type, name, summary, icon, devices,
@@ -480,13 +524,14 @@ pub fn webfinger(handle: &str, actor_url: &str, activitypub: Option<&str>) -> Re
     Ok(json!({ "subject": format!("acct:{h}"), "links": links }))
 }
 
-/// Links that verify both ways (section 3.7): `backlinks` maps each link id to whether the other
-/// side links back, as the app found out. Only those are shown as verified.
+/// Links that verify both ways (section 3.7): `backlinks` maps `"<type> <id>"` to whether the other
+/// side links back, as the app found out for that kind of link. Only those are shown as verified.
 pub fn verified_links(resolved: &Value, backlinks: &Value) -> Value {
     let mut m = Map::new();
     for l in resolved["state"]["links"].as_array().into_iter().flatten() {
-        if let Some(id) = l["id"].as_str() {
-            m.insert(id.into(), json!(backlinks[id] == true));
+        if let (Some(t), Some(id)) = (l["type"].as_str(), l["id"].as_str()) {
+            let k = format!("{t} {id}");
+            m.insert(k.clone(), json!(backlinks[&k] == true));
         }
     }
     Value::Object(m)
@@ -496,6 +541,9 @@ pub fn verified_links(resolved: &Value, backlinks: &Value) -> Value {
 /// `federation::verify_sign_in`, against the actor document and the receiver's resolved log.
 pub fn verify_sign_in(record: &Value, doc: &Value, resolved: &Value, audience: &str, challenge: &str, now: i64) -> Result<Value> {
     use crate::social::federation::{SIGN_IN, SIGN_IN_SKEW_MS};
+    if resolved["state"]["end"] == true {
+        return Err(err("UNTRUSTED", "This identity has been retired"));
+    }
     let actor = verify_actor_document(doc, resolved)?;
     let b = &record["body"];
     let fields = ["v", "actor", "device", "audience", "challenge", "issued"];

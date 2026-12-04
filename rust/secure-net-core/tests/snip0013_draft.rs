@@ -202,3 +202,82 @@ fn forged_broken_and_rolled_back_logs_are_refused() {
     classical["body"]["account"] = json!(ed_half);
     assert!(ask(json!({ "op": "identity.resolve", "ops": [classical], "siteKeys": sites.keys() })).is_err());
 }
+
+#[test]
+fn review_findings_on_the_reference_code() {
+    let p = person();
+    let sites = Sites::new();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    // A recovery "key" that isn't two well-formed halves, and a non-string handle, are refused.
+    for params in [json!({ "recovery": ["."], "handles": ["x@a.example"], "hosts": ["a.example"], "now": T0 }), json!({ "handles": [null], "hosts": ["a.example"], "now": T0 })] {
+        assert!(ask(json!({ "op": "identity.genesis", "account": p.account, "params": params })).is_err());
+    }
+    // A genesis without an explicit "prev": null is refused, even when properly signed.
+    let mut body = p.genesis["body"].clone();
+    body.as_object_mut().unwrap().remove("prev");
+    let no_prev = ok(json!({ "op": "sign", "kind": "actor.operation", "body": body, "key": p.account }));
+    assert!(ask(json!({ "op": "identity.resolve", "ops": [no_prev], "siteKeys": sites.keys() })).is_err());
+    // Members the signature doesn't cover (which would change the record id) are refused.
+    let mut padded = p.genesis.clone();
+    padded["cosigs"] = json!([]);
+    assert!(ask(json!({ "op": "identity.resolve", "ops": [padded], "siteKeys": sites.keys() })).is_err());
+    let mut padded = p.genesis.clone();
+    padded["sig"]["extra"] = json!("x");
+    assert!(ask(json!({ "op": "identity.resolve", "ops": [padded], "siteKeys": sites.keys() })).is_err());
+
+    // The attacker adds their own recovery key on the stolen branch and signs with it: the owner's
+    // original recovery key still outranks it, judged by the fork point's keys.
+    let attacker_rec = ok(json!({ "op": "createAccount" }));
+    let stolen = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "recovery": [attacker_rec["publicKey"]] }, "now": T0 + H }));
+    let entrench = ok(json!({ "op": "identity.next", "signer": attacker_rec, "prev": stolen, "changes": { "account": ok(json!({ "op": "createAccount" }))["publicKey"] }, "now": T0 + 2 * H }));
+    let recovery = ok(json!({ "op": "identity.next", "signer": p.recovery, "prev": p.genesis, "changes": { "account": ok(json!({ "op": "createAccount" }))["publicKey"] }, "now": T0 + 11 * H }));
+    let (s, r) = (id_of(&stolen), id_of(&recovery));
+    let receipts: Vec<Value> = [sites.receipts(&actor, &s, &[T0 + H, T0 + H, T0 + H]), sites.receipts(&actor, &r, &[T0 + 11 * H, T0 + 11 * H, T0 + 11 * H])].concat();
+    let out = resolve(&[&p.genesis, &stolen, &entrench, &recovery], &receipts, &sites, json!({}));
+    assert_eq!(out["status"], "recovered");
+    assert_eq!(out["head"], r.as_str());
+
+    // Hosts under one registrable domain count as one observer.
+    let account = ok(json!({ "op": "createAccount" }));
+    let rec = ok(json!({ "op": "createAccount" }));
+    let subs = ["a.one.example", "b.one.example", "one.example"];
+    let g = ok(json!({ "op": "identity.genesis", "account": account, "params": { "recovery": [rec["publicKey"]], "handles": ["x@one.example"], "hosts": subs, "now": T0 } }));
+    let a2 = ok(json!({ "op": "identity.actorId", "genesis": g })).as_str().unwrap().to_string();
+    let st = ok(json!({ "op": "identity.next", "signer": account, "prev": g, "changes": { "account": ok(json!({ "op": "createAccount" }))["publicKey"] }, "now": T0 + H }));
+    let rc = ok(json!({ "op": "identity.next", "signer": rec, "prev": g, "changes": { "account": ok(json!({ "op": "createAccount" }))["publicKey"] }, "now": T0 + 2 * H }));
+    let mut keys = serde_json::Map::new();
+    let mut rs = vec![];
+    for (i, h) in subs.iter().enumerate() {
+        keys.insert(h.to_string(), sites.0[i]["publicKey"].clone());
+        rs.push(ok(json!({ "op": "identity.receipt", "siteKey": sites.0[i], "site": h, "actor": a2, "operation": id_of(&st), "seen": T0 + H })));
+        rs.push(ok(json!({ "op": "identity.receipt", "siteKey": sites.0[i], "site": h, "actor": a2, "operation": id_of(&rc), "seen": T0 + 2 * H })));
+    }
+    let out = ok(json!({ "op": "identity.resolve", "ops": [g, st, rc], "receipts": rs, "siteKeys": Value::Object(keys) }));
+    assert_eq!(out["status"], "manual", "one domain is one observer, so too few");
+
+    // When a pin decides a manual fork, the conflict is still reported.
+    let alt = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 96 }, "now": T0 + H }));
+    let alt2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 48 }, "now": T0 + H }));
+    let out = resolve(&[&p.genesis, &alt, &alt2], &[], &sites, json!({ "pinned": id_of(&alt) }));
+    assert_eq!(out["head"], id_of(&alt).as_str());
+    assert_eq!(out["conflicts"].as_array().unwrap().len(), 1);
+
+    // A retired identity can't sign in.
+    let device = ok(json!({ "op": "createDevice" }));
+    let devices = ok(json!({ "op": "signDeviceList", "account": p.account, "devices": [{ "kid": device["kid"], "sign": device["sign"]["publicKey"], "dh": device["dh"]["pk"] }], "seq": 1, "now": T0 }));
+    let end = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "end": true }, "now": T0 + H }));
+    let res = resolve(&[&p.genesis, &end], &[], &sites, json!({}));
+    assert_eq!(res["ended"], true);
+    let doc = ok(json!({ "op": "identity.actorDocument", "account": p.account, "resolved": res, "params": { "devices": devices, "now": T0 } }));
+    let ch = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY";
+    let rec = ok(json!({ "op": "social.signInRecord", "device": device, "actor": res["actor"], "audience": "https://cards.example", "challenge": ch, "now": T0 }));
+    assert!(ask(json!({ "op": "identity.verifySignIn", "record": rec, "actorRecord": doc, "resolved": res, "audience": "https://cards.example", "challenge": ch, "now": T0 })).is_err());
+
+    // Link evidence is per type and id: the same URL can verify as a web link but not as ActivityPub.
+    let url = "https://social.example/@alex";
+    let linked = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "links": [{ "type": "web", "id": url }, { "type": "activitypub", "id": url }] }, "now": T0 + H }));
+    let res = resolve(&[&p.genesis, &linked], &[], &sites, json!({}));
+    let v = ok(json!({ "op": "identity.verifiedLinks", "resolved": res, "backlinks": { format!("web {url}"): true } }));
+    assert_eq!(v[format!("web {url}")], true);
+    assert_eq!(v[format!("activitypub {url}")], false);
+}
