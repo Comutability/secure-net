@@ -506,6 +506,10 @@ pub fn host_append_within(stored: &[Value], head: Option<&str>, incoming: &[Valu
             refused.push(id);
             continue;
         }
+        // Checks below see a supplied genesis spelling; it is kept only if the operation is.
+        if new_twin.is_some() {
+            log.aliases.insert(raw.clone(), log.genesis.clone());
+        }
         let priority = signer_priority(op, &log.nodes[&prev].record["body"]);
         let recovery = priority.is_some_and(|p| p < ACCOUNT);
         // Past the lifetime limit, only a one-operation recovery branch that forks earlier than
@@ -514,6 +518,13 @@ pub fn host_append_within(stored: &[Value], head: Option<&str>, incoming: &[Valu
             let past: i64 = ops[total.min(ops.len())..].iter().filter_map(|o| safe_int(&o["body"]["seq"])).min().unwrap_or(i64::MAX);
             let ok = recovery && main.contains(&prev) && prev != head && log.seq_of(&prev) + 1 < past && log.check(op).is_ok();
             if !ok {
+                // A full host still witnesses a takeover it refuses.
+                if main.contains(&prev) && !noticed.iter().any(|n| n["prev"] == prev.as_str()) && log.check(op).is_ok() {
+                    noticed.push(json!({ "op": id, "prev": prev }));
+                }
+                if new_twin.is_some() {
+                    log.aliases.remove(&raw);
+                }
                 refused.push(id);
                 continue;
             }
@@ -532,11 +543,14 @@ pub fn host_append_within(stored: &[Value], head: Option<&str>, incoming: &[Valu
             while let Some(p) = log.nodes[&root].parent.clone().filter(|p| !main.contains(p)) {
                 root = p;
             }
-            // Branch roots off the main chain, in arrival order: the first four get the long limit.
-            let mut roots: Vec<(usize, String)> = main
+            // Every recovery-signed operation the host ever admitted, in arrival order (followed
+            // branches included, so a branch's limit never changes when the head moves): a branch
+            // whose root is among the first four gets the long limit.
+            let mut roots: Vec<(usize, String)> = log
+                .nodes
                 .iter()
-                .flat_map(|m| log.nodes[m].children.iter().filter(|ch| !main.contains(*ch) && log.nodes[*ch].priority < ACCOUNT))
-                .map(|ch| (arrived.get(ch).copied().unwrap_or(usize::MAX), ch.clone()))
+                .filter(|(_, n)| n.parent.is_some() && n.priority < ACCOUNT)
+                .map(|(id, _)| (arrived.get(id).copied().unwrap_or(usize::MAX), id.clone()))
                 .collect();
             roots.sort();
             let early = roots.iter().take(MAX_RECOVERY_BRANCHES).any(|(_, r)| *r == root);
@@ -548,11 +562,11 @@ pub fn host_append_within(stored: &[Value], head: Option<&str>, incoming: &[Valu
             if main.contains(&prev) && !noticed.iter().any(|n| n["prev"] == prev.as_str()) && log.check(op).is_ok() {
                 noticed.push(json!({ "op": id, "prev": prev }));
             }
+            if new_twin.is_some() {
+                log.aliases.remove(&raw);
+            }
             refused.push(id);
             continue;
-        }
-        if new_twin.is_some() {
-            log.aliases.insert(raw.clone(), log.genesis.clone());
         }
         if log.add(&id, op).is_err() {
             if new_twin.is_some() {
@@ -709,27 +723,29 @@ fn judge(log: &Log, f: &Value, r: &str, others: &[String], times: &HashMap<(Stri
     // One delay per registrable domain: several hosts of one domain are one observer. Where they
     // disagree, the longest delay counts (the cautious choice).
     let mut by_domain: BTreeMap<String, i64> = BTreeMap::new();
-    // Delays run from the first time any counted site saw any of the replaced operations. A site
-    // that missed the replaced branch, or was shown it late, can't make a late recovery look early;
-    // a site backdating its receipt only makes delays longer, which goes to the person.
     // Everything on the replaced branches counts as replaced, not only their first operations.
     let replaced: Vec<String> = others.iter().flat_map(|b| log.subtree(b)).collect();
     let first_seen = |s: &String| replaced.iter().filter_map(|b| times.get(&(s.clone(), b.clone()))).min().copied();
-    let Some(tb) = sites.iter().filter_map(first_seen).min() else {
-        return Verdict::Manual("No counted site saw the operations the recovery would replace".into());
-    };
+    // A site counts if it has receipts for a replaced operation and for the recovery, in order.
+    let mut counted: Vec<(&String, i64, i64)> = vec![];
     for s in &sites {
-        let own = first_seen(s);
-        if let (Some(own), Some(tr)) = (own, times.get(&(s.clone(), r.to_string()))) {
-            let tr = *tr;
-            // A site's own receipts must be in order too, not only against the earliest site's.
-            if tr < tb || tr < own {
+        if let (Some(own), Some(tr)) = (first_seen(s), times.get(&(s.clone(), r.to_string()))) {
+            if *tr < own {
                 notes.push(format!("{s} reports the recovery before the operation it replaces, and is left out"));
             } else {
-                let d = by_domain.entry(registrable_domain(s)).or_insert(tr - tb);
-                *d = (*d).max(tr - tb);
+                counted.push((s, own, *tr));
             }
         }
+    }
+    // Delays run from the first time any counted site saw any replaced operation. A site that
+    // isn't counted can't move that start; a counted site backdating its receipt only makes delays
+    // longer, which goes to the person.
+    let Some(tb) = counted.iter().map(|c| c.1).min() else {
+        return Verdict::Manual("No counted site saw both the operations the recovery would replace and the recovery".into());
+    };
+    for (s, _, tr) in counted {
+        let d = by_domain.entry(registrable_domain(s)).or_insert(tr - tb);
+        *d = (*d).max(tr - tb);
     }
     let delays: Vec<i64> = by_domain.into_values().collect();
     if delays.len() < 3 {
@@ -786,7 +802,7 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
         // Conflicts name the fork point and its branches only, so a crafted log can't make this
         // answer huge; the leaves are listed (16 per branch at most) only where the person must choose.
         if let Some(next) = choices.iter().find_map(|c| follow(Some(c))) {
-            notes.push("Followed the person's decision at this fork".into());
+            notes.push(format!("Followed the person's decision at fork {cur}"));
             conflicts.push(json!({ "forkPoint": cur, "branches": children }));
             status = "manual";
             cur = next;

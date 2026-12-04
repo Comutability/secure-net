@@ -217,7 +217,7 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
             }
             "identity.hostAppend" => {
                 let h = match crate::js::safe_int(&req["totalLimit"]) {
-                    Some(t) if t > 0 => idl::host_append_within(list(req, "stored"), req["head"].as_str(), list(req, "incoming"), s(req, "actor"), t as usize)?,
+                    Some(t) if t > 0 => idl::host_append_within(list(req, "stored"), req["head"].as_str(), list(req, "incoming"), s(req, "actor"), t.min(3_900) as usize)?,
                     _ => idl::host_append(list(req, "stored"), req["head"].as_str(), list(req, "incoming"), s(req, "actor"))?,
                 };
                 json!({ "ops": h.ops, "head": h.head, "refused": h.refused, "noticed": h.noticed })

@@ -634,6 +634,11 @@ fn sixth_review_findings() {
     let late = next(&k1, &t1, json!({ "account": fresh()["publicKey"], "window": 30 }));
     let out2 = append(&out["ops"], &out["head"], vec![late]);
     assert_eq!(out2["ops"].as_array().unwrap().len(), out["ops"].as_array().unwrap().len());
+    // A full host still notices (and so can receipt) a valid takeover it refuses.
+    let sibling = next(&p.account, &p.genesis, json!({ "account": fresh()["publicKey"], "window": 31 }));
+    let out3 = append(&out["ops"], &out["head"], vec![sibling.clone()]);
+    assert_eq!(out3["noticed"][0]["op"], id_of(&sibling).as_str());
+    assert_eq!(out3["ops"].as_array().unwrap().len(), out["ops"].as_array().unwrap().len());
 
     // B2. A different takeover at each host: merged as they are (within the receiver's limit),
     // each host's receipt for its own takeover counts, and the recovery is accepted.
