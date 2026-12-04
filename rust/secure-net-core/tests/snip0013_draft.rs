@@ -268,7 +268,11 @@ fn review_findings_on_the_reference_code() {
     let end = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "end": true }, "now": T0 + H }));
     let res = resolve(&[&p.genesis, &end], &[], &sites, json!({}));
     assert_eq!(res["ended"], true);
-    let doc = ok(json!({ "op": "identity.actorDocument", "account": p.account, "resolved": res, "params": { "devices": devices, "now": T0 } }));
+    // No new document for an ended identity, and an old one no longer checks out.
+    assert!(ask(json!({ "op": "identity.actorDocument", "account": p.account, "resolved": res, "params": { "devices": devices, "now": T0 } })).is_err());
+    let before = resolve(&[&p.genesis], &[], &sites, json!({}));
+    let doc = ok(json!({ "op": "identity.actorDocument", "account": p.account, "resolved": before, "params": { "devices": devices, "now": T0 } }));
+    assert!(ask(json!({ "op": "identity.verifyActor", "record": doc, "resolved": res })).is_err());
     let ch = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY";
     let rec = ok(json!({ "op": "social.signInRecord", "device": device, "actor": res["actor"], "audience": "https://cards.example", "challenge": ch, "now": T0 }));
     assert!(ask(json!({ "op": "identity.verifySignIn", "record": rec, "actorRecord": doc, "resolved": res, "audience": "https://cards.example", "challenge": ch, "now": T0 })).is_err());
@@ -280,4 +284,81 @@ fn review_findings_on_the_reference_code() {
     let v = ok(json!({ "op": "identity.verifiedLinks", "resolved": res, "backlinks": { format!("web {url}"): true } }));
     assert_eq!(v[format!("web {url}")], true);
     assert_eq!(v[format!("activitypub {url}")], false);
+}
+
+/// Second-round review of the reference code: re-encoded signatures, several attacker branches,
+/// pruning, ports, final choices and the expected id.
+#[test]
+fn second_review_findings() {
+    let p = person();
+    let sites = Sites::new();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    let op2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 48 }, "now": T0 + H }));
+
+    // 1. Flipping the ignored bits of a signature's last character no longer makes a second id.
+    let mut twin = op2.clone();
+    let v = twin["sig"]["value"].as_str().unwrap().to_string();
+    let last = v.chars().last().unwrap();
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let i = alphabet.find(last).unwrap();
+    let flipped = alphabet.chars().nth(i ^ 1).unwrap();
+    twin["sig"]["value"] = json!(format!("{}{flipped}", &v[..v.len() - 1]));
+    assert!(ask(json!({ "op": "identity.resolve", "ops": [p.genesis, op2, twin], "receipts": [], "siteKeys": {} })).is_err());
+    // The same body signed twice is one operation, not a fork.
+    let resent = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 48 }, "now": T0 + H }));
+    assert_eq!(resolve(&[&p.genesis, &op2, &resent], &[], &sites, json!({}))["status"], "ok");
+
+    // 2. Two attacker branches don't stop an in-window recovery seen by three sites.
+    let (stolen, recovery) = takeover(&p);
+    let attacker2 = ok(json!({ "op": "createAccount" }));
+    let stolen2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "account": attacker2["publicKey"], "recovery": [] }, "now": T0 + H }));
+    let (s, s2, r) = (id_of(&stolen), id_of(&stolen2), id_of(&recovery));
+    let receipts: Vec<Value> = [
+        sites.receipts(&actor, &s, &[T0 + H, T0 + H, T0 + H]),
+        sites.receipts(&actor, &s2, &[T0 + 2 * H, T0 + 2 * H, T0 + 2 * H]),
+        sites.receipts(&actor, &r, &[T0 + 11 * H, T0 + 11 * H, T0 + 12 * H]),
+    ]
+    .concat();
+    let out = resolve(&[&p.genesis, &stolen, &stolen2, &recovery], &receipts, &sites, json!({ "pinned": s }));
+    assert_eq!(out["status"], "recovered");
+    assert_eq!(out["head"], r.as_str());
+
+    // 5. The person's decision is final: later receipts don't overturn it.
+    let chosen = resolve(&[&p.genesis, &stolen, &recovery], &receipts, &sites, json!({ "choice": s }));
+    assert_eq!(chosen["head"], s.as_str());
+
+    // 6. A host serving someone else's log is caught by the expected id.
+    let wrong = resolve(&[&p.genesis], &[], &sites, json!({ "expect": "AAAAAAAAAAAAAAAAAAAAAA" }));
+    assert_eq!(wrong["status"], "refused");
+
+    // 3. A flood of siblings from one key is pruned, not fatal; the recovery stays.
+    let mut flood: Vec<Value> = (0..20).map(|i| ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 25 + i }, "now": T0 + H }))).collect();
+    flood.push(p.genesis.clone());
+    flood.push(recovery.clone());
+    let refs: Vec<&Value> = flood.iter().collect();
+    let out = resolve(&refs, &[], &sites, json!({ "choice": r }));
+    assert_eq!(out["head"], r.as_str());
+    // A pinned branch is never pruned, however low its id sorts.
+    let pin = id_of(&flood[19]);
+    assert_eq!(resolve(&refs, &[], &sites, json!({ "pinned": pin }))["head"], pin.as_str());
+
+    // 4. One host on three ports is one observer.
+    let account = ok(json!({ "op": "createAccount" }));
+    let rec_key = ok(json!({ "op": "createAccount" }));
+    let ported = ["one.example:443", "one.example:8443", "one.example:9443"];
+    let g = ok(json!({ "op": "identity.genesis", "account": account, "params": { "recovery": [rec_key["publicKey"]], "handles": ["alex@one.example"], "hosts": ported, "now": T0 } }));
+    let a = ok(json!({ "op": "identity.actorId", "genesis": g })).as_str().unwrap().to_string();
+    let thief = ok(json!({ "op": "createAccount" }));
+    let bad = ok(json!({ "op": "identity.next", "signer": account, "prev": g, "changes": { "account": thief["publicKey"], "recovery": [] }, "now": T0 + H }));
+    let good = ok(json!({ "op": "identity.next", "signer": rec_key, "prev": g, "changes": {}, "now": T0 + 2 * H }));
+    let keys: Vec<Value> = ported.iter().map(|_| ok(json!({ "op": "createAccount" }))).collect();
+    let mut site_keys = serde_json::Map::new();
+    let mut rs = vec![];
+    for (h, k) in ported.iter().zip(&keys) {
+        site_keys.insert(h.to_string(), k["publicKey"].clone());
+        rs.push(ok(json!({ "op": "identity.receipt", "siteKey": k, "site": h, "actor": a, "operation": id_of(&bad), "seen": T0 + H })));
+        rs.push(ok(json!({ "op": "identity.receipt", "siteKey": k, "site": h, "actor": a, "operation": id_of(&good), "seen": T0 + 2 * H })));
+    }
+    let out = ok(json!({ "op": "identity.resolve", "ops": [g, bad, good], "receipts": rs, "siteKeys": site_keys }));
+    assert_eq!(out["status"], "manual");
 }

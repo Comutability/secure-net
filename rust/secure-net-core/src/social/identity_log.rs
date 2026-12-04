@@ -21,7 +21,12 @@ use crate::wire::federation::norm_host;
 pub const OPERATION: &str = "actor.operation";
 pub const RECEIPT: &str = "actor.receipt";
 const HOUR_MS: i64 = 3_600_000;
+/// How deep a log may grow (its highest seq), and how many operations a receiver keeps.
 const MAX_OPS: usize = 1000;
+/// The most operations a receiver will look at before pruning; more is refused outright.
+const MAX_INPUT: usize = 10_000;
+/// At each fork point a receiver keeps at most this many children signed by any one key.
+const MAX_SAME_SIGNER: usize = 2;
 const LINK_TYPES: [&str; 4] = ["activitypub", "atproto", "web", "secure-net"];
 const OP_FIELDS: [&str; 12] = ["v", "prev", "seq", "account", "recovery", "window", "handles", "hosts", "links", "issued", "end", "from"];
 /// Priority of the account key: lower than every recovery key (recovery key `i` has priority `i`).
@@ -36,8 +41,15 @@ fn err(code: &'static str, msg: impl Into<String>) -> Error {
 fn hybrid(v: &Value) -> Option<&str> {
     let k = v.as_str()?;
     let (ed, pq) = k.split_once('.')?;
-    let ok = crate::bytes::from_b64u(ed).is_ok_and(|b| b.len() == 32) && crate::bytes::from_b64u(pq).is_ok_and(|b| b.len() == 1952);
+    let ok = canonical_b64u(ed).is_some_and(|b| b.len() == 32) && canonical_b64u(pq).is_some_and(|b| b.len() == 1952);
     ok.then_some(k)
+}
+
+/// Decoded bytes, only if `s` is the one canonical base64url spelling of them. The decoder ignores
+/// leftover bits in the last character, so without this one signature or key has several spellings,
+/// and each would give a record a different id.
+fn canonical_b64u(s: &str) -> Option<Vec<u8>> {
+    crate::bytes::from_b64u(s).ok().filter(|b| crate::bytes::b64u(b) == s)
 }
 
 fn record_id_ok(v: &Value) -> bool {
@@ -158,7 +170,7 @@ pub fn next(signer: &SigningKey, prev: &Value, changes: &Value, now: i64) -> Res
     obj.insert("prev".into(), json!(record_id(prev)?));
     let seq = safe_int(&pb["seq"]).unwrap_or(0) + 1;
     if seq as usize > MAX_OPS {
-        return Err(err("BAD_INPUT", format!("A log holds at most {MAX_OPS} operations; this version can't extend it further")));
+        return Err(err("BAD_INPUT", format!("A log is at most {MAX_OPS} operations deep; this version can't extend it further")));
     }
     obj.insert("seq".into(), json!(seq));
     obj.insert("issued".into(), json!(now));
@@ -189,8 +201,21 @@ pub struct Log {
 
 /// Check every operation of a log (in any order; forks allowed). Returns the checked log.
 pub fn verify_log(ops: &[Value]) -> Result<Log> {
-    if ops.is_empty() || ops.len() > MAX_OPS {
-        return Err(err("BAD_LOG", format!("A log has 1 to {MAX_OPS} operations")));
+    verify_log_keeping(ops, &[])
+}
+
+/// As `verify_log`, never pruning the operations named in `keep` (a receiver's pinned head and the
+/// person's choices) or their ancestors.
+///
+/// Pruning (SNIP-0013 "Size"): a log is at most 1,000 operations deep. Someone holding a key can sign
+/// any number of siblings, so a receiver keeps at most two children per signing key at each fork
+/// point (two is enough to see that a key signed conflicting operations), and at most 1,000
+/// operations in all, shallowest first and recovery keys before the account key. Pruned operations
+/// and everything after them are dropped, not refused, so they can't make the whole log unreadable.
+/// Hosts store and serve `Log::ops()`, the pruned log.
+pub fn verify_log_keeping(ops: &[Value], keep: &[&str]) -> Result<Log> {
+    if ops.is_empty() || ops.len() > MAX_INPUT {
+        return Err(err("BAD_LOG", format!("A log has 1 to {MAX_INPUT} operations")));
     }
     let mut by_id: BTreeMap<String, &Value> = BTreeMap::new();
     for op in ops {
@@ -203,8 +228,36 @@ pub fn verify_log(ops: &[Value]) -> Result<Log> {
         if !strict {
             return Err(err("BAD_LOG", "An operation carries members its signature doesn't cover"));
         }
+        let canonical = |k: &str| op["sig"].get(k).is_none_or(|v| v.as_str().and_then(canonical_b64u).is_some());
+        if !canonical("value") || !canonical("pq") {
+            return Err(err("BAD_LOG", "A signature isn't in canonical base64url"));
+        }
         check_body(&op["body"])?;
         by_id.insert(record_id(op)?, op);
+    }
+    // One body, one operation: the same body signed twice (ML-DSA signing is randomised) is a
+    // resend, not a fork. Keep the lowest record id.
+    // If the receiver pinned or chose one of the twins, that is the one kept.
+    let mut bodies: HashMap<String, String> = HashMap::new();
+    for (id, op) in &by_id {
+        let body = canonical_json(&op["body"])?;
+        if keep.contains(&id.as_str()) {
+            bodies.insert(body, id.clone());
+        } else {
+            bodies.entry(body).or_insert_with(|| id.clone());
+        }
+    }
+    let firsts: HashSet<String> = bodies.into_values().collect();
+    let twins: Vec<String> = by_id.keys().filter(|id| !firsts.contains(*id)).cloned().collect();
+    for t in &twins {
+        by_id.remove(t);
+    }
+    let mut protected: HashSet<String> = HashSet::new();
+    for k in keep {
+        let mut cur = by_id.get(*k).map(|_| k.to_string());
+        while let Some(c) = cur.filter(|c| protected.insert(c.clone())) {
+            cur = by_id.get(&c).and_then(|o| o["body"]["prev"].as_str()).map(str::to_string);
+        }
     }
     let geneses: Vec<_> = by_id.iter().filter(|(_, o)| o["body"]["prev"].is_null()).collect();
     if geneses.len() != 1 {
@@ -215,10 +268,25 @@ pub fn verify_log(ops: &[Value]) -> Result<Log> {
     let gkid = key_id(&account)?;
     verify(g, |k| (k == gkid).then(|| account.clone()), Some(&[OPERATION])).map_err(|e| err("UNTRUSTED", format!("Genesis: {}", e.message)))?;
     let mut nodes = HashMap::from([(gid.clone(), Node { record: g.clone(), parent: None, priority: ACCOUNT, signer: account.clone(), children: vec![] })]);
-    let mut rest: Vec<(&String, &&Value)> = by_id.iter().filter(|(id, _)| **id != gid).collect();
-    rest.sort_by_key(|(_, o)| safe_int(&o["body"]["seq"]).unwrap_or(0));
-    for (id, op) in rest {
+    let rest: Vec<(&String, &&Value)> = by_id.iter().filter(|(id, _)| **id != gid).collect();
+    // Shallowest first; within one depth, recovery keys before the account key, then by id.
+    let mut rest: Vec<(i64, i64, &String, &&Value)> = rest
+        .into_iter()
+        .map(|(id, op)| {
+            let seq = safe_int(&op["body"]["seq"]).unwrap_or(0);
+            let pri = by_id.get(op["body"]["prev"].as_str().unwrap_or_default()).and_then(|p| signer_priority(op, &p["body"])).unwrap_or(ACCOUNT + 1);
+            (seq, pri, id, op)
+        })
+        .collect();
+    rest.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    let mut dropped: HashSet<String> = HashSet::new();
+    let mut per_signer: HashMap<(String, i64), usize> = HashMap::new();
+    for (_, _, id, op) in rest {
         let prev = op["body"]["prev"].as_str().unwrap_or_default().to_string();
+        if dropped.contains(&prev) {
+            dropped.insert(id.clone());
+            continue;
+        }
         let Some(parent) = nodes.get(&prev) else { return Err(err("BAD_LOG", "An operation's prev isn't in the log")) };
         let pb = parent.record["body"].clone();
         if pb["end"] == true {
@@ -235,6 +303,12 @@ pub fn verify_log(ops: &[Value]) -> Result<Log> {
             }
         }
         verify(op, |k| keys.get(k).cloned(), Some(&[OPERATION])).map_err(|e| err("UNTRUSTED", format!("Operation {}: {}", op["body"]["seq"], e.message)))?;
+        let count = per_signer.entry((prev.clone(), priority)).or_insert(0);
+        if !protected.contains(id) && (*count >= MAX_SAME_SIGNER || nodes.len() >= MAX_OPS) {
+            dropped.insert(id.clone());
+            continue;
+        }
+        *count += 1;
         nodes.get_mut(&prev).unwrap().children.push(id.clone());
         let signer = if priority == ACCOUNT { pb["account"].as_str() } else { pb["recovery"][priority as usize].as_str() }.unwrap_or_default().to_string();
         nodes.insert(id.clone(), Node { record: (*op).clone(), parent: Some(prev), priority, signer, children: vec![] });
@@ -271,6 +345,13 @@ impl Log {
 
     pub fn contains(&self, id: &str) -> bool {
         self.nodes.contains_key(id)
+    }
+
+    /// The operations kept after pruning, shallowest first: what a host stores and serves.
+    pub fn ops(&self) -> Vec<Value> {
+        let mut v: Vec<&Node> = self.nodes.values().collect();
+        v.sort_by_key(|n| (safe_int(&n.record["body"]["seq"]).unwrap_or(0), n.priority));
+        v.into_iter().map(|n| n.record.clone()).collect()
     }
 }
 
@@ -318,6 +399,17 @@ pub fn receipt_times(receipts: &[Value], site_keys: &Value, actor: &str) -> (Has
 /// can merge two independent sites under an unusual suffix, which only makes recovery more cautious.
 pub fn registrable_domain(host: &str) -> String {
     const TWO_LEVEL: [&str; 12] = ["co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "com.br", "co.za"];
+    // One host on several ports is one observer; an IP literal is its own domain.
+    if let Some(v6) = host.strip_prefix('[') {
+        return format!("[{}]", v6.split(']').next().unwrap_or_default());
+    }
+    let host = match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
+    };
+    if host.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit())) {
+        return host.to_string();
+    }
     let labels: Vec<&str> = host.split('.').collect();
     let take = if labels.len() >= 3 && TWO_LEVEL.contains(&labels[labels.len() - 2..].join(".").as_str()) { 3 } else { 2 };
     labels[labels.len().saturating_sub(take)..].join(".")
@@ -329,7 +421,8 @@ enum Verdict {
 }
 
 /// Section 3.2: may recovery operation `r` replace branch `b`, both children of fork point `f`?
-fn judge(log: &Log, f: &Value, r: &str, b: &str, times: &HashMap<(String, String), i64>, witnesses: &[String], notes: &mut Vec<String>) -> Verdict {
+/// `others`: every other child of the fork point; their subtrees are what the recovery replaces.
+fn judge(log: &Log, f: &Value, r: &str, others: &[String], times: &HashMap<(String, String), i64>, witnesses: &[String], notes: &mut Vec<String>) -> Verdict {
     // Priorities are judged by the fork point's keys: a key added on the replaced branch ranks
     // below every key the fork point names.
     let at_fork = |key: &str| -> i64 {
@@ -339,7 +432,7 @@ fn judge(log: &Log, f: &Value, r: &str, b: &str, times: &HashMap<(String, String
         f["recovery"].as_array().and_then(|r| r.iter().position(|k| k.as_str() == Some(key))).map_or(ACCOUNT + 1, |i| i as i64)
     };
     let rp = at_fork(&log.nodes[r].signer);
-    if log.subtree(b).iter().any(|id| at_fork(&log.nodes[id].signer) <= rp) {
+    if others.iter().flat_map(|b| log.subtree(b)).any(|id| at_fork(&log.nodes[&id].signer) <= rp) {
         return Verdict::Manual("The replaced branch was signed by a key of equal or higher priority".into());
     }
     let window = safe_int(&f["window"]).unwrap_or(72) * HOUR_MS;
@@ -351,7 +444,9 @@ fn judge(log: &Log, f: &Value, r: &str, b: &str, times: &HashMap<(String, String
     // disagree, the longest delay counts (the cautious choice).
     let mut by_domain: BTreeMap<String, i64> = BTreeMap::new();
     for s in &sites {
-        if let (Some(tb), Some(tr)) = (times.get(&(s.clone(), b.to_string())), times.get(&(s.clone(), r.to_string()))) {
+        // The site's delay runs from the first of the replaced operations it saw.
+        let tb = others.iter().filter_map(|b| times.get(&(s.clone(), b.clone()))).min();
+        if let (Some(tb), Some(tr)) = (tb, times.get(&(s.clone(), r.to_string()))) {
             if tr < tb {
                 notes.push(format!("{s} reports the recovery before the operation it replaces, and is left out"));
             } else {
@@ -383,8 +478,17 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
     if let Some(p) = o["pinned"].as_str().filter(|p| !log.contains(p)) {
         return json!({ "actor": log.actor, "status": "refused", "head": null, "notes": [format!("The log doesn't contain the pinned head {p}")], "candidates": [] });
     }
+    if let Some(e) = o["expect"].as_str().filter(|e| *e != log.actor) {
+        return json!({ "actor": log.actor, "status": "refused", "head": null, "notes": [format!("This is the log of {}, not of {e}", log.actor)], "candidates": [] });
+    }
     let pinned = o["pinned"].as_str();
-    let choice = o["choice"].as_str().filter(|c| log.contains(c));
+    // The person's decisions (section 3.10, decision 4): final, so they win over any verdict.
+    let choices: Vec<&str> = match &o["choice"] {
+        Value::String(c) => vec![c.as_str()],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => vec![],
+    };
+    let choices: Vec<&str> = choices.into_iter().filter(|c| log.contains(c)).collect();
     let mut notes = vec![];
     let mut replaced: Vec<String> = vec![];
     let mut status = "ok";
@@ -402,33 +506,38 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
         let leaves = |c: &String| json!(log.subtree(c).into_iter().filter(|id| log.nodes[id].children.is_empty()).collect::<Vec<_>>());
         let f = log.nodes[&cur].record["body"].clone();
         let follow = |want: Option<&str>| want.and_then(|w| children.iter().find(|c| log.is_ancestor_or_self(c, w)).cloned());
-        let verdict = if children.len() > 2 {
-            Verdict::Manual("More than two branches fork here".into())
+        let candidates: Vec<Value> = children.iter().map(leaves).collect();
+        if let Some(next) = choices.iter().find_map(|c| follow(Some(c))) {
+            notes.push("Followed the person's decision at this fork".into());
+            conflicts.push(json!({ "forkPoint": cur, "candidates": candidates }));
+            status = "manual";
+            cur = next;
+            continue;
+        }
+        // The single highest-priority child may replace all the others; a tie goes to the person.
+        let top = children.iter().map(|c| log.nodes[c].priority).min().unwrap_or(ACCOUNT);
+        let best: Vec<&String> = children.iter().filter(|c| log.nodes[*c].priority == top).collect();
+        let verdict = if best.len() > 1 {
+            Verdict::Manual("Two branches were signed by the same key".into())
         } else {
-            let (a, b) = (&children[0], &children[1]);
-            let (pa, pb) = (log.nodes[a].priority, log.nodes[b].priority);
-            if pa == pb {
-                Verdict::Manual("Two branches were signed by the same key".into())
-            } else {
-                let (r, other) = if pa < pb { (a, b) } else { (b, a) };
-                match judge(log, &f, r, other, times, &witnesses, &mut notes) {
-                    Verdict::Accept => {
-                        replaced.push(other.clone());
-                        status = "recovered";
-                        cur = r.clone();
-                        continue;
-                    }
-                    m => m,
+            let r = best[0].clone();
+            let others: Vec<String> = children.iter().filter(|c| **c != r).cloned().collect();
+            match judge(log, &f, &r, &others, times, &witnesses, &mut notes) {
+                Verdict::Accept => {
+                    replaced.extend(others);
+                    status = "recovered";
+                    cur = r;
+                    continue;
                 }
+                m => m,
             }
         };
         let Verdict::Manual(why) = verdict else { unreachable!() };
         notes.push(why);
         // Manual: the person's choice wins, then whatever this receiver had pinned.
         // The conflict is always reported, even when a choice or pin decides which branch to follow.
-        let candidates: Vec<Value> = children.iter().map(leaves).collect();
         conflicts.push(json!({ "forkPoint": cur, "candidates": candidates }));
-        match follow(choice).or_else(|| follow(pinned)) {
+        match follow(pinned) {
             Some(next) => {
                 status = "manual";
                 cur = next;
@@ -441,7 +550,7 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
     if let Some(p) = pinned {
         let on_path = log.is_ancestor_or_self(p, &cur);
         let was_replaced = replaced.iter().any(|r| log.is_ancestor_or_self(r, p));
-        if !on_path && !was_replaced && choice.is_none() {
+        if !on_path && !was_replaced && choices.is_empty() {
             notes.push("The log doesn't contain the pinned head and no recovery replaced it".into());
             return json!({ "actor": log.actor, "status": "refused", "head": null, "notes": notes, "candidates": [] });
         }
@@ -482,6 +591,9 @@ pub fn verify_actor_document(doc: &Value, resolved: &Value) -> Result<Value> {
     }
     if resolved["head"].is_null() {
         return Err(err("UNTRUSTED", "This identity's log isn't resolved here"));
+    }
+    if resolved["ended"] == true || state["end"] == true {
+        return Err(err("UNTRUSTED", "This identity has ended"));
     }
     if b["id"] != resolved["actor"] || b["account"] != state["account"] || b["log"] != json!({ "seq": resolved["seq"], "head": resolved["head"] }) {
         return Err(err("UNTRUSTED", "The document doesn't match the identity's log"));

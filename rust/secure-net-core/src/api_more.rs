@@ -202,7 +202,14 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
             "identity.actorId" => json!(idl::actor_id(&req["genesis"])?),
             "identity.receipt" => idl::receipt(&key(req, "siteKey")?, s(req, "site"), s(req, "actor"), s(req, "operation"), crate::js::safe_int(&req["seen"]).map_or_else(now, Ok)?)?,
             "identity.resolve" => {
-                let log = idl::verify_log(list(req, "ops"))?;
+                // Never prune what this receiver pinned or the person chose.
+                let mut keep: Vec<&str> = req["pinned"].as_str().into_iter().collect();
+                match &req["choice"] {
+                    Value::String(c) => keep.push(c),
+                    Value::Array(a) => keep.extend(a.iter().filter_map(Value::as_str)),
+                    _ => {}
+                }
+                let log = idl::verify_log_keeping(list(req, "ops"), &keep)?;
                 let (times, liars) = idl::receipt_times(list(req, "receipts"), &req["siteKeys"], &log.actor);
                 let mut out = idl::resolve(&log, &times, req);
                 if !liars.is_empty() {
