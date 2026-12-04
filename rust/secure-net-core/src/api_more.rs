@@ -192,7 +192,7 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
             "social.activityDigest" => json!(act::activity_digest(&req["record"])?),
             // Draft SNIP-0012 (experimental).
             "social.signInRecord" => fed::sign_in_record(&device("device")?, s(req, "actor"), s(req, "audience"), s(req, "challenge"), now()?)?,
-            "social.verifySignIn" => fed::verify_sign_in(&req["record"], &req["actorRecord"], s(req, "audience"), s(req, "challenge"), crate::js::safe_int(&req["minSeq"]).unwrap_or(0), now()?)?,
+            "social.verifySignIn" => fed::verify_sign_in(&req["record"], &req["actorRecord"], s(req, "audience"), s(req, "challenge"), crate::js::safe_int(&req["minSeq"]).filter(|n| *n >= 1).ok_or_else(|| Error::new("BAD_INPUT", "minSeq: the sequence number pinned when the challenge started"))?, now()?)?,
             "social.deliveryClass" => json!(fed::delivery_class(&req["envelope"])?),
             "social.policyProblems" => json!(fed::policy_problems(&req["policy"])),
             "social.policyDecision" => fed::policy_decision(&req["policy"], req["host"].as_str(), s(req, "purpose"), s(req, "class"), req["withdrawalOfAccepted"] == true)?,

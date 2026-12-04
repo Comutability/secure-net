@@ -129,17 +129,24 @@ pub fn policy_problems(policy: &Value) -> Vec<String> {
     p
 }
 
+// The same host form as handles (CVP-017), lower case, with an optional port.
 fn host_ok(h: &str) -> bool {
-    !h.is_empty() && h.len() <= 253 && h.contains('.') && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    h == h.to_ascii_lowercase() && crate::wire::federation::host_ok(h)
 }
 
 /// SNIP-0012 section 2.2: may this site `accept` (or `show`) `class` from `host`?
 /// `withdrawal_of_accepted` is true for an `Undo` or `Delete` of something accepted earlier,
-/// which is always allowed. Returns `{ allowed, class, code? }`.
+/// which is always allowed. `host` is the authenticated sending host, or `None` only for sealed
+/// sending, which hides it: a sealed delivery is then judged as `direct` by the default rule,
+/// whatever its own class (SNIP-0012 section 2.2, rule 2). Returns `{ allowed, class, code? }`.
 pub fn policy_decision(policy: &Value, host: Option<&str>, purpose: &str, class: &str, withdrawal_of_accepted: bool) -> Result<Value> {
     if purpose != "accept" && purpose != "show" {
         return Err(err("BAD_INPUT", "purpose is accept or show"));
     }
+    if host.is_some_and(|h| !host_ok(h)) {
+        return Err(err("BAD_INPUT", "host must be a lower-case host, as in handles"));
+    }
+    let class = if host.is_none() && purpose == "accept" { "direct" } else { class };
     let problems = policy_problems(policy);
     if !problems.is_empty() {
         return Err(err("BAD_INPUT", problems.join("; ")));
@@ -231,6 +238,14 @@ mod tests {
         assert_eq!(d(Some("other.example.org"), "show", "example.cardcanvas.pokemoncard")["allowed"], true);
         assert_eq!(d(Some("spam.example.net"), "show", "example.cardcanvas.pokemoncard")["code"], "BLOCKED");
         assert_eq!(d(None, "accept", "direct")["code"], "POLICY");
+        // Sealed sending is judged as direct whatever its own class.
+        assert_eq!(d(None, "accept", "group")["class"], "direct");
+        // Hosts take the handle form, with a port; malformed or upper-case hosts are refused.
+        let ported = json!({ "v": 1, "default": { "show": [], "accept": [] }, "sites": { "chat.example.org:8443": { "show": [], "accept": ["Like"] } } });
+        assert!(policy_problems(&ported).is_empty());
+        assert_eq!(policy_decision(&ported, Some("chat.example.org:8443"), "accept", "Like", false).unwrap()["allowed"], true);
+        assert!(policy_decision(&policy, Some("Chat.Example.org"), "accept", "Like", false).is_err());
+        assert!(policy_decision(&policy, Some("bad host"), "accept", "Like", false).is_err());
         assert_eq!(policy_decision(&policy, Some("spam.example.net"), "accept", "Like", true).unwrap()["allowed"], true);
         assert!(policy_decision(&json!({ "v": 2 }), None, "accept", "Like", false).is_err());
         assert!(policy_decision(&policy, None, "read", "Like", false).is_err());
