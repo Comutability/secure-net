@@ -2,8 +2,9 @@ name: Package
 # Publishes the WebAssembly npm package (pkg/web and pkg/node), built from the Rust core, so apps
 # and sites can vendor one reviewed build instead of rebuilding or porting it. Nothing goes to npm.
 #
-# - Each push to main that is still main's head updates the `wasm-package` branch: one commit
-#   holding the package, SHA256SUMS and SOURCE (the main commit it was built from). Fetch with
+# - Each push to main that is still main's head adds a commit to the `wasm-package` branch,
+#   holding the package, SHA256SUMS and SOURCE (the main commit it was built from); earlier
+#   packages stay in its history. Fetch with
 #   git clone --depth 1 --branch wasm-package https://github.com/Comutability/secure-net
 #   and check SOURCE and SHA256SUMS. Builds from pull requests are never published.
 # - Consumers that need a particular fix should check SOURCE is that main commit or a later one:
@@ -108,6 +109,10 @@ jobs:
           git init -q -b wasm-package
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Build on the previous package commit, so every published package stays in the
+          # branch's history and an exact earlier one can be restored. No force-push: if
+          # another publisher got there first, this push fails instead of overwriting it.
+          if git fetch -q --depth 1 "$remote" wasm-package; then git reset -q --soft FETCH_HEAD; fi
           git add -A
           git commit -q -m "WebAssembly package built from $BUILT"
-          git push -f "$remote" wasm-package
+          git push "$remote" HEAD:refs/heads/wasm-package
