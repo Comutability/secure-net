@@ -24,9 +24,7 @@ const HOUR_MS: i64 = 3_600_000;
 /// How deep a log may grow (its highest seq), and how many operations a receiver keeps.
 const MAX_OPS: usize = 1000;
 /// The most operations a receiver will look at before pruning; more is refused outright.
-const MAX_INPUT: usize = 10_000;
-/// At each fork point a receiver keeps at most this many children signed by any one key.
-const MAX_SAME_SIGNER: usize = 2;
+const MAX_INPUT: usize = 20_000;
 const LINK_TYPES: [&str; 4] = ["activitypub", "atproto", "web", "secure-net"];
 const OP_FIELDS: [&str; 12] = ["v", "prev", "seq", "account", "recovery", "window", "handles", "hosts", "links", "issued", "end", "from"];
 /// Priority of the account key: lower than every recovery key (recovery key `i` has priority `i`).
@@ -190,6 +188,8 @@ struct Node {
     /// The signer's public key.
     signer: String,
     children: Vec<String>,
+    /// Hosts only: whether this operation was stored within the host's limit (`host_append`).
+    within_cap: bool,
 }
 
 /// A checked identity log: every operation verified against the keys of the one before it.
@@ -197,126 +197,198 @@ pub struct Log {
     pub actor: String,
     genesis: String,
     nodes: HashMap<String, Node>,
+    /// Other spellings of the genesis (the same body, signed again), and their records.
+    aliases: HashMap<String, String>,
+    alias_records: Vec<Value>,
+    /// Operations left out because they didn't check out (bad shape or signature, unknown prev,
+    /// a parent that ended the identity, a broken seq, deeper than 1,000).
+    pub dropped: usize,
+}
+
+/// The shape checks that don't depend on the rest of the log. Returns the record id.
+fn well_formed(op: &Value) -> Option<String> {
+    if op["kind"] != OPERATION {
+        return None;
+    }
+    // Only kind, body and one signature: anything else would change the record id unsigned.
+    let strict = op.as_object().is_some_and(|o| o.keys().all(|k| ["kind", "body", "sig"].contains(&k.as_str())))
+        && op["sig"].as_object().is_some_and(|o| o.keys().all(|k| ["kid", "alg", "value", "pq"].contains(&k.as_str())));
+    // Canonical base64url only: otherwise one signature has several spellings and so several ids.
+    let canonical = |k: &str| op["sig"].get(k).is_none_or(|v| v.as_str().and_then(canonical_b64u).is_some());
+    if !strict || !canonical("value") || !canonical("pq") || check_body(&op["body"]).is_err() {
+        return None;
+    }
+    if safe_int(&op["body"]["seq"]).is_none_or(|s| s as usize > MAX_OPS) {
+        return None;
+    }
+    record_id(op).ok()
 }
 
 /// Check every operation of a log (in any order; forks allowed). Returns the checked log.
+/// The log must have one genesis body; use `verify_log_for` when the actor id is known.
 pub fn verify_log(ops: &[Value]) -> Result<Log> {
-    verify_log_keeping(ops, &[])
+    verify_log_for(ops, None)
 }
 
-/// As `verify_log`, never pruning the operations named in `keep` (a receiver's pinned head and the
-/// person's choices) or their ancestors.
-///
-/// Pruning (SNIP-0013 "Size"): a log is at most 1,000 operations deep. Someone holding a key can sign
-/// any number of siblings, so a receiver keeps at most two children per signing key at each fork
-/// point (two is enough to see that a key signed conflicting operations), and at most 1,000
-/// operations in all, shallowest first and recovery keys before the account key. Pruned operations
-/// and everything after them are dropped, not refused, so they can't make the whole log unreadable.
-/// Hosts store and serve `Log::ops()`, the pruned log.
-pub fn verify_log_keeping(ops: &[Value], keep: &[&str]) -> Result<Log> {
+/// Check a log for the actor `expect` (if given). Operations that don't check out are left out
+/// (`Log::dropped`) rather than making the whole log unreadable, so one bad source can't poison a
+/// receiver that merges what several hosts serve. Nothing valid is ever pruned: limits on size are
+/// the hosts' job (`host_append`), and a receiver refuses only more than 20,000 operations.
+pub fn verify_log_for(ops: &[Value], expect: Option<&str>) -> Result<Log> {
     if ops.is_empty() || ops.len() > MAX_INPUT {
         return Err(err("BAD_LOG", format!("A log has 1 to {MAX_INPUT} operations")));
     }
     let mut by_id: BTreeMap<String, &Value> = BTreeMap::new();
+    let mut dropped = 0;
     for op in ops {
-        if op["kind"] != OPERATION {
-            return Err(err("BAD_LOG", "Not an identity operation"));
-        }
-        // Only kind, body and one signature: anything else would change the record id unsigned.
-        let strict = op.as_object().is_some_and(|o| o.keys().all(|k| ["kind", "body", "sig"].contains(&k.as_str())))
-            && op["sig"].as_object().is_some_and(|o| o.keys().all(|k| ["kid", "alg", "value", "pq"].contains(&k.as_str())));
-        if !strict {
-            return Err(err("BAD_LOG", "An operation carries members its signature doesn't cover"));
-        }
-        let canonical = |k: &str| op["sig"].get(k).is_none_or(|v| v.as_str().and_then(canonical_b64u).is_some());
-        if !canonical("value") || !canonical("pq") {
-            return Err(err("BAD_LOG", "A signature isn't in canonical base64url"));
-        }
-        check_body(&op["body"])?;
-        by_id.insert(record_id(op)?, op);
-    }
-    // One body, one operation: the same body signed twice (ML-DSA signing is randomised) is a
-    // resend, not a fork. Keep the lowest record id.
-    // If the receiver pinned or chose one of the twins, that is the one kept.
-    let mut bodies: HashMap<String, String> = HashMap::new();
-    for (id, op) in &by_id {
-        let body = canonical_json(&op["body"])?;
-        if keep.contains(&id.as_str()) {
-            bodies.insert(body, id.clone());
-        } else {
-            bodies.entry(body).or_insert_with(|| id.clone());
+        match well_formed(op) {
+            Some(id) => {
+                by_id.insert(id, op);
+            }
+            None => dropped += 1,
         }
     }
-    let firsts: HashSet<String> = bodies.into_values().collect();
-    let twins: Vec<String> = by_id.keys().filter(|id| !firsts.contains(*id)).cloned().collect();
-    for t in &twins {
-        by_id.remove(t);
-    }
-    let mut protected: HashSet<String> = HashSet::new();
-    for k in keep {
-        let mut cur = by_id.get(*k).map(|_| k.to_string());
-        while let Some(c) = cur.filter(|c| protected.insert(c.clone())) {
-            cur = by_id.get(&c).and_then(|o| o["body"]["prev"].as_str()).map(str::to_string);
+    let mut log = start(&by_id, expect)?;
+    log.dropped += dropped;
+    let mut rest: Vec<(i64, &String, &&Value)> = by_id.iter().filter(|(id, _)| !log.nodes.contains_key(*id) && !log.aliases.contains_key(*id)).map(|(id, op)| (safe_int(&op["body"]["seq"]).unwrap_or(0), id, op)).collect();
+    rest.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, id, op) in rest {
+        if log.add(id, op, true).is_err() {
+            log.dropped += 1;
         }
     }
-    let geneses: Vec<_> = by_id.iter().filter(|(_, o)| o["body"]["prev"].is_null()).collect();
-    if geneses.len() != 1 {
-        return Err(err("BAD_LOG", "A log has exactly one genesis"));
+    for n in log.nodes.values_mut() {
+        n.children.sort();
     }
-    let (gid, g) = (geneses[0].0.clone(), *geneses[0].1);
-    let account = g["body"]["account"].as_str().unwrap_or_default().to_string();
-    let gkid = key_id(&account)?;
-    verify(g, |k| (k == gkid).then(|| account.clone()), Some(&[OPERATION])).map_err(|e| err("UNTRUSTED", format!("Genesis: {}", e.message)))?;
-    let mut nodes = HashMap::from([(gid.clone(), Node { record: g.clone(), parent: None, priority: ACCOUNT, signer: account.clone(), children: vec![] })]);
-    let rest: Vec<(&String, &&Value)> = by_id.iter().filter(|(id, _)| **id != gid).collect();
-    // Shallowest first; within one depth, recovery keys before the account key, then by id.
-    let mut rest: Vec<(i64, i64, &String, &&Value)> = rest
-        .into_iter()
-        .map(|(id, op)| {
-            let seq = safe_int(&op["body"]["seq"]).unwrap_or(0);
-            let pri = by_id.get(op["body"]["prev"].as_str().unwrap_or_default()).and_then(|p| signer_priority(op, &p["body"])).unwrap_or(ACCOUNT + 1);
-            (seq, pri, id, op)
-        })
-        .collect();
-    rest.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
-    let mut dropped: HashSet<String> = HashSet::new();
-    let mut per_signer: HashMap<(String, i64), usize> = HashMap::new();
-    for (_, _, id, op) in rest {
-        let prev = op["body"]["prev"].as_str().unwrap_or_default().to_string();
-        if dropped.contains(&prev) {
-            dropped.insert(id.clone());
+    Ok(log)
+}
+
+/// The genesis: the one valid genesis (for `expect`, if given). Every genesis with that body is the
+/// same operation, whoever re-signed it, so their children all hang off one node.
+fn start(by_id: &BTreeMap<String, &Value>, expect: Option<&str>) -> Result<Log> {
+    let mut found: Vec<(String, &Value, String)> = vec![];
+    for (id, g) in by_id.iter().filter(|(_, o)| o["body"]["prev"].is_null()) {
+        let account = g["body"]["account"].as_str().unwrap_or_default().to_string();
+        let Ok(gkid) = key_id(&account) else { continue };
+        if verify(g, |k| (k == gkid).then(|| account.clone()), Some(&[OPERATION])).is_err() {
             continue;
         }
-        let Some(parent) = nodes.get(&prev) else { return Err(err("BAD_LOG", "An operation's prev isn't in the log")) };
-        let pb = parent.record["body"].clone();
+        let actor = actor_id(g)?;
+        if expect.is_none_or(|e| e == actor) {
+            found.push((id.clone(), *g, actor));
+        }
+    }
+    let mut actors: Vec<&String> = found.iter().map(|f| &f.2).collect();
+    actors.sort();
+    actors.dedup();
+    if actors.len() != 1 {
+        return Err(err("BAD_LOG", "A log has exactly one genesis"));
+    }
+    let (gid, g, actor) = found[0].clone();
+    let account = g["body"]["account"].as_str().unwrap_or_default().to_string();
+    let mut nodes = HashMap::from([(gid.clone(), Node { record: g.clone(), parent: None, priority: ACCOUNT, signer: account, children: vec![], within_cap: true })]);
+    let mut aliases = HashMap::new();
+    for (id, _, _) in &found[1..] {
+        aliases.insert(id.clone(), gid.clone());
+    }
+    let alias_records = found[1..].iter().map(|f| f.1.clone()).collect();
+    Ok(Log { actor, genesis: gid, nodes: std::mem::take(&mut nodes), aliases, alias_records, dropped: 0 })
+}
+
+/// A host keeps at most this many operations in the ordinary way (`host_append`).
+const HOST_CAP: usize = 1000;
+/// At each fork point a host keeps at most this many children signed by any one key.
+const MAX_SAME_SIGNER: usize = 2;
+
+impl Log {
+    /// Attach `op` (already well formed) to its parent, checking seq, end and signer.
+    fn add(&mut self, id: &str, op: &Value, within_cap: bool) -> std::result::Result<(), &'static str> {
+        if self.nodes.contains_key(id) || self.aliases.contains_key(id) {
+            return Ok(());
+        }
+        let raw = op["body"]["prev"].as_str().ok_or("a second genesis")?;
+        let prev = self.aliases.get(raw).cloned().unwrap_or_else(|| raw.to_string());
+        let pb = self.nodes.get(&prev).ok_or("its prev isn't in the log")?.record["body"].clone();
         if pb["end"] == true {
-            return Err(err("BAD_LOG", "Nothing may follow an ended identity"));
+            return Err("nothing may follow an ended identity");
         }
         if safe_int(&op["body"]["seq"]) != safe_int(&pb["seq"]).map(|s| s + 1) {
-            return Err(err("BAD_LOG", "seq isn't continuous"));
+            return Err("seq isn't continuous");
         }
-        let priority = signer_priority(op, &pb).ok_or_else(|| err("UNTRUSTED", "Signed by a key the previous operation doesn't name"))?;
+        let priority = signer_priority(op, &pb).ok_or("signed by a key the previous operation doesn't name")?;
         let mut keys = HashMap::new();
         for k in std::iter::once(&pb["account"]).chain(pb["recovery"].as_array().into_iter().flatten()) {
             if let Some(k) = k.as_str() {
-                keys.insert(key_id(k)?, k.to_string());
+                keys.insert(key_id(k).map_err(|_| "bad key")?, k.to_string());
             }
         }
-        verify(op, |k| keys.get(k).cloned(), Some(&[OPERATION])).map_err(|e| err("UNTRUSTED", format!("Operation {}: {}", op["body"]["seq"], e.message)))?;
-        let count = per_signer.entry((prev.clone(), priority)).or_insert(0);
-        if !protected.contains(id) && (*count >= MAX_SAME_SIGNER || nodes.len() >= MAX_OPS) {
-            dropped.insert(id.clone());
+        verify(op, |k| keys.get(k).cloned(), Some(&[OPERATION])).map_err(|_| "bad signature")?;
+        let signer = if priority == ACCOUNT { pb["account"].as_str() } else { pb["recovery"][priority as usize].as_str() }.unwrap_or_default().to_string();
+        self.nodes.get_mut(&prev).ok_or("its prev isn't in the log")?.children.push(id.to_string());
+        self.nodes.insert(id.to_string(), Node { record: op.clone(), parent: Some(prev), priority, signer, children: vec![], within_cap });
+        Ok(())
+    }
+}
+
+/// Hosts (SNIP-0013 "Size"): append `incoming` to the `stored` log of `actor`, in arrival order,
+/// never removing anything already stored. Returns the new stored log and the ids refused.
+///
+/// - At each fork point a host keeps at most two children signed by any one key, first come first
+///   kept: enough to show that a key signed conflicting operations.
+/// - Past 1,000 operations it keeps only operations signed by a recovery key their parent names,
+///   and only when the parent was kept within the 1,000. So a recovery from any earlier point is
+///   always kept, however much someone holding the account key floods the log, and the total stays
+///   under 9,000.
+/// - Operations that don't check out are refused.
+pub fn host_append(stored: &[Value], incoming: &[Value], actor: &str) -> Result<(Vec<Value>, Vec<String>)> {
+    let mut geneses: BTreeMap<String, &Value> = BTreeMap::new();
+    for op in stored.iter().chain(incoming) {
+        if op["body"]["prev"].is_null() {
+            if let Some(id) = well_formed(op) {
+                geneses.insert(id, op);
+            }
+        }
+    }
+    let mut log = start(&geneses, Some(actor))?;
+    let mut out: Vec<Value> = vec![];
+    let mut refused = vec![];
+    let mut counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut seen = HashSet::new();
+    for op in stored.iter().chain(incoming) {
+        let Some(id) = well_formed(op) else {
+            refused.push(record_id(op).unwrap_or_default());
+            continue;
+        };
+        if !seen.insert(id.clone()) {
             continue;
         }
-        *count += 1;
-        nodes.get_mut(&prev).unwrap().children.push(id.clone());
-        let signer = if priority == ACCOUNT { pb["account"].as_str() } else { pb["recovery"][priority as usize].as_str() }.unwrap_or_default().to_string();
-        nodes.insert(id.clone(), Node { record: (*op).clone(), parent: Some(prev), priority, signer, children: vec![] });
+        if op["body"]["prev"].is_null() {
+            if log.nodes.contains_key(&id) || log.aliases.contains_key(&id) {
+                out.push(op.clone());
+            } else {
+                refused.push(id);
+            }
+            continue;
+        }
+        let raw = op["body"]["prev"].as_str().unwrap_or_default();
+        let prev = log.aliases.get(raw).cloned().unwrap_or_else(|| raw.to_string());
+        let Some(parent) = log.nodes.get(&prev) else {
+            refused.push(id);
+            continue;
+        };
+        let parent_within = parent.within_cap;
+        let priority = signer_priority(op, &parent.record["body"]);
+        let key = (prev.clone(), op["sig"]["kid"].as_str().unwrap_or_default().to_string());
+        let within = log.nodes.len() < HOST_CAP;
+        let allowed = counts.get(&key).copied().unwrap_or(0) < MAX_SAME_SIGNER && (within || (parent_within && priority.is_some_and(|p| p < ACCOUNT)));
+        if !allowed || log.add(&id, op, within).is_err() {
+            refused.push(id);
+            continue;
+        }
+        *counts.entry(key).or_insert(0) += 1;
+        out.push(op.clone());
     }
-    for n in nodes.values_mut() {
-        n.children.sort();
-    }
-    Ok(Log { actor: actor_id(g)?, genesis: gid, nodes })
+    Ok((out, refused))
 }
 
 impl Log {
@@ -349,9 +421,9 @@ impl Log {
 
     /// The operations kept after pruning, shallowest first: what a host stores and serves.
     pub fn ops(&self) -> Vec<Value> {
-        let mut v: Vec<&Node> = self.nodes.values().collect();
-        v.sort_by_key(|n| (safe_int(&n.record["body"]["seq"]).unwrap_or(0), n.priority));
-        v.into_iter().map(|n| n.record.clone()).collect()
+        let mut v: Vec<(i64, &String, &Node)> = self.nodes.iter().map(|(id, n)| (safe_int(&n.record["body"]["seq"]).unwrap_or(0), id, n)).collect();
+        v.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        v.into_iter().map(|(_, _, n)| n.record.clone()).chain(self.alias_records.iter().cloned()).collect()
     }
 }
 
@@ -443,10 +515,16 @@ fn judge(log: &Log, f: &Value, r: &str, others: &[String], times: &HashMap<(Stri
     // One delay per registrable domain: several hosts of one domain are one observer. Where they
     // disagree, the longest delay counts (the cautious choice).
     let mut by_domain: BTreeMap<String, i64> = BTreeMap::new();
+    // Delays run from the first time any counted site saw any of the replaced operations. A site
+    // that missed the replaced branch, or was shown it late, can't make a late recovery look early;
+    // a site backdating its receipt only makes delays longer, which goes to the person.
+    let Some(tb) = sites.iter().flat_map(|s| others.iter().filter_map(move |b| times.get(&(s.clone(), b.clone())))).min().copied() else {
+        return Verdict::Manual("No counted site saw the operations the recovery would replace".into());
+    };
     for s in &sites {
-        // The site's delay runs from the first of the replaced operations it saw.
-        let tb = others.iter().filter_map(|b| times.get(&(s.clone(), b.clone()))).min();
-        if let (Some(tb), Some(tr)) = (tb, times.get(&(s.clone(), r.to_string()))) {
+        let saw_replaced = others.iter().any(|b| times.contains_key(&(s.clone(), b.clone())));
+        if let (true, Some(tr)) = (saw_replaced, times.get(&(s.clone(), r.to_string()))) {
+            let tr = *tr;
             if tr < tb {
                 notes.push(format!("{s} reports the recovery before the operation it replaces, and is left out"));
             } else {
@@ -614,6 +692,9 @@ pub fn verify_actor_document(doc: &Value, resolved: &Value) -> Result<Value> {
 /// Whether `handle` counts for this actor: the domain points to the actor id (`pointer`, the
 /// parsed `{ actor }` from HTTPS or DNS) and the resolved log lists the handle.
 pub fn handle_check(handle: &str, pointer: &Value, resolved: &Value) -> Value {
+    if resolved["ended"] == true {
+        return json!({ "ok": false, "reason": "This identity has ended" });
+    }
     let Some(h) = handle_of(&json!(handle)) else { return json!({ "ok": false, "reason": "Not a handle" }) };
     if pointer["actor"] != resolved["actor"] {
         return json!({ "ok": false, "reason": "The domain points to a different identity" });
@@ -639,6 +720,9 @@ pub fn webfinger(handle: &str, actor_url: &str, activitypub: Option<&str>) -> Re
 /// Links that verify both ways (section 3.7): `backlinks` maps `"<type> <id>"` to whether the other
 /// side links back, as the app found out for that kind of link. Only those are shown as verified.
 pub fn verified_links(resolved: &Value, backlinks: &Value) -> Value {
+    if resolved["ended"] == true {
+        return json!({});
+    }
     let mut m = Map::new();
     for l in resolved["state"]["links"].as_array().into_iter().flatten() {
         if let (Some(t), Some(id)) = (l["type"].as_str(), l["id"].as_str()) {

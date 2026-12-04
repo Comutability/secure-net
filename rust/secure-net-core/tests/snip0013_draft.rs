@@ -178,13 +178,19 @@ fn forged_broken_and_rolled_back_logs_are_refused() {
     assert!(ask(json!({ "op": "identity.next", "signer": stranger, "prev": p.genesis, "changes": {}, "now": T0 })).is_err());
     let mut forged = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": {}, "now": T0 + H }));
     forged["body"]["hosts"] = json!(["evil.example"]);
-    assert!(ask(json!({ "op": "identity.resolve", "ops": [p.genesis, forged], "siteKeys": sites.keys() })).is_err());
-    // Two geneses, or a missing link.
+    // A forged operation is left out, not followed (and doesn't make the log unreadable).
+    let out = ok(json!({ "op": "identity.resolve", "ops": [p.genesis, forged], "siteKeys": sites.keys() }));
+    assert_eq!(out["head"], id_of(&p.genesis).as_str());
+    assert_eq!(out["dropped"], 1);
+    // Two geneses: refused, unless the receiver says which actor it expects.
     let other = person();
     assert!(ask(json!({ "op": "identity.resolve", "ops": [p.genesis, other.genesis], "siteKeys": sites.keys() })).is_err());
+    let mine = ok(json!({ "op": "identity.actorId", "genesis": p.genesis }));
+    assert_eq!(ok(json!({ "op": "identity.resolve", "ops": [p.genesis, other.genesis], "siteKeys": sites.keys(), "expect": mine }))["actor"], mine);
     let op2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": {}, "now": T0 + H }));
     let op3 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": op2, "changes": {}, "now": T0 + 2 * H }));
-    assert!(ask(json!({ "op": "identity.resolve", "ops": [p.genesis, op3], "siteKeys": sites.keys() })).is_err());
+    // A missing link: what hangs off it is left out.
+    assert_eq!(ok(json!({ "op": "identity.resolve", "ops": [p.genesis, op3], "siteKeys": sites.keys() }))["dropped"], 1);
     // A site serving an older log than the pinned head: refused.
     let out = resolve(&[&p.genesis, &op2], &[], &sites, json!({ "pinned": id_of(&op3) }));
     assert_eq!(out["status"], "refused");
@@ -303,10 +309,9 @@ fn second_review_findings() {
     let i = alphabet.find(last).unwrap();
     let flipped = alphabet.chars().nth(i ^ 1).unwrap();
     twin["sig"]["value"] = json!(format!("{}{flipped}", &v[..v.len() - 1]));
-    assert!(ask(json!({ "op": "identity.resolve", "ops": [p.genesis, op2, twin], "receipts": [], "siteKeys": {} })).is_err());
-    // The same body signed twice is one operation, not a fork.
-    let resent = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 48 }, "now": T0 + H }));
-    assert_eq!(resolve(&[&p.genesis, &op2, &resent], &[], &sites, json!({}))["status"], "ok");
+    let out = ok(json!({ "op": "identity.resolve", "ops": [p.genesis, op2, twin], "receipts": [], "siteKeys": {} }));
+    assert_eq!(out["status"], "ok", "the re-spelled copy is dropped, not a fork");
+    assert_eq!(out["dropped"], 1);
 
     // 2. Two attacker branches don't stop an in-window recovery seen by three sites.
     let (stolen, recovery) = takeover(&p);
@@ -328,8 +333,7 @@ fn second_review_findings() {
     assert_eq!(chosen["head"], s.as_str());
 
     // 6. A host serving someone else's log is caught by the expected id.
-    let wrong = resolve(&[&p.genesis], &[], &sites, json!({ "expect": "AAAAAAAAAAAAAAAAAAAAAA" }));
-    assert_eq!(wrong["status"], "refused");
+    assert!(ask(json!({ "op": "identity.resolve", "ops": [p.genesis], "receipts": [], "siteKeys": sites.keys(), "expect": "AAAAAAAAAAAAAAAAAAAAAA" })).is_err());
 
     // 3. A flood of siblings from one key is pruned, not fatal; the recovery stays.
     let mut flood: Vec<Value> = (0..20).map(|i| ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 25 + i }, "now": T0 + H }))).collect();
@@ -361,4 +365,103 @@ fn second_review_findings() {
     }
     let out = ok(json!({ "op": "identity.resolve", "ops": [g, bad, good], "receipts": rs, "siteKeys": site_keys }));
     assert_eq!(out["status"], "manual");
+}
+
+/// Third-round review: re-signed copies, re-signed genesis, flooding hosts, poisoned merges and
+/// sites that missed the replaced branch.
+#[test]
+fn third_review_findings() {
+    let p = person();
+    let sites = Sites::new();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    let (stolen, recovery) = takeover(&p);
+    let (s, r) = (id_of(&stolen), id_of(&recovery));
+
+    // A. The thief re-signs the recovery's body with the stolen account key. That's a separate
+    // operation (signed by a lower-priority key), and the real recovery still wins.
+    let copy = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "account": recovery["body"]["account"] }, "now": T0 + 11 * H }));
+    let c = id_of(&copy);
+    let receipts: Vec<Value> = [
+        sites.receipts(&actor, &s, &[T0 + H, T0 + H, T0 + H]),
+        sites.receipts(&actor, &c, &[T0 + 11 * H, T0 + 11 * H, T0 + 11 * H]),
+        sites.receipts(&actor, &r, &[T0 + 11 * H, T0 + 11 * H, T0 + 12 * H]),
+    ]
+    .concat();
+    let out = resolve(&[&p.genesis, &stolen, &copy, &recovery], &receipts, &sites, json!({ "pinned": s }));
+    assert_eq!(out["status"], "recovered");
+    assert_eq!(out["head"], r.as_str());
+
+    // C. A re-signed genesis is the same genesis: the honest log still reads.
+    let g2 = ok(json!({ "op": "identity.genesis", "account": p.account, "params": {
+        "recovery": p.genesis["body"]["recovery"], "handles": p.genesis["body"]["handles"], "hosts": p.genesis["body"]["hosts"], "now": T0 } }));
+    assert_ne!(id_of(&g2), id_of(&p.genesis));
+    let child = ok(json!({ "op": "identity.next", "signer": p.account, "prev": g2, "changes": { "window": 30 }, "now": T0 + H }));
+    let out = resolve(&[&p.genesis, &g2, &child], &[], &sites, json!({}));
+    assert_eq!(out["status"], "ok");
+    assert_eq!(out["head"], id_of(&child).as_str());
+
+    // D. A bad operation from one source is dropped; it doesn't make the log unreadable.
+    let mut forged = stolen.clone();
+    forged["body"]["window"] = json!(500);
+    let end = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "end": true }, "now": T0 + H }));
+    let mut after_end = end.clone();
+    after_end["body"]["prev"] = json!(id_of(&end));
+    after_end["body"]["seq"] = json!(3);
+    let out = resolve(&[&p.genesis, &forged, &after_end, &recovery], &[], &sites, json!({}));
+    assert_eq!(out["status"], "ok");
+    assert_eq!(out["dropped"], 2);
+    assert_eq!(out["head"], r.as_str());
+
+    // E. A site that never saw the replaced branch doesn't count.
+    let only_r: Vec<Value> = [sites.receipts(&actor, &s, &[T0 + H, T0 + H]), sites.receipts(&actor, &r, &[T0 + 11 * H, T0 + 11 * H, T0 + 11 * H])].concat();
+    assert_eq!(resolve(&[&p.genesis, &stolen, &recovery], &only_r, &sites, json!({}))["status"], "manual");
+}
+
+/// B. Hosts store append-only, first come first kept, and always keep a recovery from an earlier
+/// point, however much someone holding the account key floods the log.
+#[test]
+fn hosts_keep_recoveries_through_a_flood() {
+    let p = person();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    let append = |stored: &[Value], incoming: &[Value]| ok(json!({ "op": "identity.hostAppend", "stored": stored, "incoming": incoming, "actor": actor }));
+
+    // The owner's next operation arrives first and is kept; the thief's extra siblings aren't.
+    let h2 = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 48 }, "now": T0 + H }));
+    let thief: Vec<Value> = (0..3).map(|i| ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "window": 100 + i }, "now": T0 + H }))).collect();
+    let mut incoming = vec![h2.clone()];
+    incoming.extend(thief.iter().cloned());
+    let out = append(std::slice::from_ref(&p.genesis), &incoming);
+    let kept: Vec<String> = out["ops"].as_array().unwrap().iter().map(id_of).collect();
+    assert!(kept.contains(&id_of(&h2)));
+    assert_eq!(kept.len(), 3, "genesis, the owner's operation and one of the thief's");
+    assert_eq!(out["refused"].as_array().unwrap().len(), 2);
+
+    // A flood past the host's limit: a binary tree of account-signed operations.
+    let mut stored = vec![p.genesis.clone()];
+    let mut frontier = vec![p.genesis.clone()];
+    let mut n = 0;
+    while stored.len() < 1010 {
+        let mut next = vec![];
+        for parent in &frontier {
+            for _ in 0..2 {
+                n += 1;
+                next.push(ok(json!({ "op": "identity.next", "signer": p.account, "prev": parent, "changes": { "window": 24 + n % 600 }, "now": T0 + H })));
+            }
+        }
+        stored.extend(next.iter().cloned());
+        frontier = next;
+    }
+    let flooded = append(&[], &stored);
+    let held = flooded["ops"].as_array().unwrap().clone();
+    assert_eq!(held.len(), 1000);
+    // The owner's recovery from genesis is still kept; the thief's next account-signed one isn't.
+    let fresh = ok(json!({ "op": "createAccount" }));
+    let recovery = ok(json!({ "op": "identity.next", "signer": p.recovery, "prev": p.genesis, "changes": { "account": fresh["publicKey"] }, "now": T0 + 2 * H }));
+    let more = ok(json!({ "op": "identity.next", "signer": p.account, "prev": held[1], "changes": { "window": 700 }, "now": T0 + 2 * H }));
+    let out = append(&held, &[more.clone(), recovery.clone()]);
+    let kept: Vec<String> = out["ops"].as_array().unwrap().iter().map(id_of).collect();
+    assert!(kept.contains(&id_of(&recovery)));
+    assert!(!kept.contains(&id_of(&more)));
+    // Nothing stored is ever removed.
+    assert!(held.iter().all(|h| kept.contains(&id_of(h))));
 }
