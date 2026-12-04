@@ -283,6 +283,15 @@ fn review_findings_on_the_reference_code() {
     let end = ok(json!({ "op": "identity.next", "signer": p.account, "prev": p.genesis, "changes": { "end": true }, "now": T0 + H }));
     let res = resolve(&[&p.genesis, &end], &[], &sites, json!({}));
     assert_eq!(res["ended"], true);
+    // A properly signed child of the end is still refused: nothing may follow an ended identity.
+    let mut body = end["body"].clone();
+    body["prev"] = json!(id_of(&end));
+    body["seq"] = json!(3);
+    body.as_object_mut().unwrap().remove("end");
+    let after = ok(json!({ "op": "sign", "kind": "actor.operation", "key": p.account, "body": body }));
+    let res2 = resolve(&[&p.genesis, &end, &after], &[], &sites, json!({}));
+    assert_eq!(res2["head"], id_of(&end).as_str(), "the end stays the head");
+    assert_eq!(res2["dropped"], 1, "the child is dropped");
     // No new document for an ended identity, and an old one no longer checks out.
     assert!(ask(json!({ "op": "identity.actorDocument", "account": p.account, "resolved": res, "params": { "devices": devices, "now": T0 } })).is_err());
     let before = resolve(&[&p.genesis], &[], &sites, json!({}));
