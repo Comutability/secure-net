@@ -296,7 +296,12 @@ impl OpenMlsCrypto for RustCrypto {
                     .rng
                     .write()
                     .map_err(|_| CryptoError::InsufficientRandomness)?;
-                let sk = ed25519_dalek::SigningKey::generate(&mut *rng);
+                // Secure Net patch (RUSTSEC-2026-0620): ed25519-dalek 3 uses rand_core 0.10, so the
+                // seed comes from the provider's own generator and the key is built from it.
+                let mut seed = [0u8; ed25519_dalek::SECRET_KEY_LENGTH];
+                rand_core::RngCore::fill_bytes(&mut *rng, &mut seed);
+                let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+                zeroize::Zeroize::zeroize(&mut seed);
                 let pk = sk.verifying_key().to_bytes().into();
                 Ok((sk.to_bytes().into(), pk))
             }
@@ -463,13 +468,16 @@ impl OpenMlsCrypto for RustCrypto {
             SignatureScheme::ECDSA_SECP256R1_SHA256 => {
                 let k = SigningKey::from_bytes(key.into())
                     .map_err(|_| CryptoError::CryptoLibraryError)?;
-                let signature: Signature = k.sign(data);
+                // Secure Net patch (RUSTSEC-2026-0620): ECDSA uses the signature 2.x trait;
+                // ed25519-dalek 3 brought in signature 3.x.
+                let signature: Signature = p256::ecdsa::signature::Signer::sign(&k, data);
                 Ok(signature.to_der().to_bytes().into())
             }
             SignatureScheme::ECDSA_SECP384R1_SHA384 => {
                 let k = p384::ecdsa::SigningKey::from_bytes(key.into())
                     .map_err(|_| CryptoError::CryptoLibraryError)?;
-                let signature: p384::ecdsa::Signature = k.sign(data);
+                // Secure Net patch (RUSTSEC-2026-0620): name the signature 2.x trait.
+                let signature: p384::ecdsa::Signature = p384::ecdsa::signature::Signer::sign(&k, data);
                 Ok(signature.to_der().to_bytes().into())
             }
             SignatureScheme::ED25519 => {

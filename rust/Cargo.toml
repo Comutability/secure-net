@@ -14,3 +14,4 @@ rust-version = "1.88"
 [patch.crates-io]
 openmls_traits = { path = "vendor/openmls_traits" }
 openmls_rust_crypto = { path = "vendor/openmls_rust_crypto" }
+openmls_basic_credential = { path = "vendor/openmls_basic_credential" }
