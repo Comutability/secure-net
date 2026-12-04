@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
+          ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v5
         with:
@@ -71,6 +71,8 @@ jobs:
         run: |
           (cd out && sha256sum -c SHA256SUMS)
           (cd out/tree && sha256sum -c SHA256SUMS)
+      # If main moves between this check and the push, the branch can briefly hold this (older,
+      # genuine main) build until the next run publishes; SOURCE always says which commit it is.
       - name: Update the wasm-package branch (only from main's current head)
         if: github.event_name == 'push'
         env:
@@ -89,13 +91,21 @@ jobs:
           git add -A
           git commit -q -m "WebAssembly package built from $BUILT"
           git push -f "$remote" wasm-package
-      - name: Attach to the release (once; never replaces assets)
+      - name: Attach to the release (adds only what is missing; never replaces assets)
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
           REPO: ${{ github.repository }}
         run: |
-          gh release upload "$TAG" out/comutability-secure-net-*.tgz out/SHA256SUMS --repo "$REPO"
+          # The tag must still name the commit that was built.
+          tagged=$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha)
+          [ "$tagged" = "$(cat out/tree/SOURCE)" ] || { echo "Tag $TAG now points at $tagged, not the built commit"; exit 1; }
+          have=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+          for f in out/comutability-secure-net-*.tgz out/SHA256SUMS; do
+            name=$(basename "$f")
+            if printf '%s\n' "$have" | grep -qx "$name"; then echo "$name already attached"; else gh release upload "$TAG" "$f" --repo "$REPO"; fi
+          done
+          # Whatever is attached must be exactly this build: a mismatch needs a maintainer.
           mkdir check && gh release download "$TAG" --repo "$REPO" --dir check --pattern 'comutability-secure-net-*.tgz' --pattern SHA256SUMS
-          (cd check && sha256sum -c SHA256SUMS)
+          cmp check/SHA256SUMS out/SHA256SUMS && (cd check && sha256sum -c SHA256SUMS)
