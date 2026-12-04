@@ -103,6 +103,11 @@ release commits instead: v0.6.0 to `2cef8e8` (the Rust port followed it, and shi
 v0.7.0 to `e3b1450` (draft SNIP-0007 code followed it, and shipped as 0.8.0). Some documentation
 also landed after 0.3.1 and 0.4.0 without a new number, and is in those tags.
 
+0.9.0 adds experimental, unreviewed reference code for draft SNIP-0012 (signing in to another
+site with a Secure Net identity, and site content policy): `social.signInRecord`,
+`social.verifySignIn`, `social.deliveryClass`, `social.policyProblems` and `social.policyDecision`.
+SNIP-0012 is not approved.
+
 0.8.0 adds the experimental, unreviewed SNIP-0007 account-transfer primitives (`transfer`) and
 draft SNIP-0008. Neither SNIP is approved; see each proposal's status.
 

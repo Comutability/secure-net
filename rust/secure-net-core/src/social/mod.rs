@@ -8,3 +8,4 @@ pub mod repo;
 pub mod vocabulary;
 pub mod client;
 pub mod site;
+pub mod federation;
