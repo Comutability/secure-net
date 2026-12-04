@@ -4,7 +4,7 @@ This explains what Secure Net is, what exists today, and how people, developers 
 use it. It's written to be read by anyone; the technical names in brackets point to the
 specifications in [`spec/`](../spec/README.md) for those who want the detail.
 
-**Status: draft.** Everything described here is implemented and tested in this repository, but
+**Status: draft.** Everything not marked *proposal* is implemented and tested in this repository, but
 none of it has had a human cryptographic review, and no proposal has been accepted yet. Sections
 marked *proposal* are still open pull requests.
 
@@ -21,7 +21,7 @@ Secure Net keeps two things separate.
   own devices. No platform can sign as them or read their private messages.
 - Platforms that want to work together use the **standard identity**. A platform can also define
   its own kind of identity, if it gives the protocol the few things it needs (*proposal*:
-  [SNIP-0014](../snips/SNIP-0014.md)).
+  SNIP-0014, still an open pull request: [#36](https://github.com/Comutability/secure-net/pull/36)).
 
 **Transport** carries what someone sends.
 
@@ -59,8 +59,12 @@ proofs. Signing in somewhere with a Secure Net identity proves who you are; it d
 anything and isn't anonymous.
 
 **Quantum-resistant** means every key exchange pairs a classical algorithm with a post-quantum one
-(X25519 with ML-KEM-768, or X-Wing in groups). Every signature pairs Ed25519 with ML-DSA. An
-attacker has to break both.
+(X25519 with ML-KEM-768, or X-Wing in groups). Identity records, actor documents, device lists
+and prekeys are signed with both Ed25519 and ML-DSA, so a forger has to break both. Direct messages
+are authenticated by the session they travel in, which starts from those signed keys. Two
+group signatures use one algorithm: MLS groups sign with ML-DSA-87 alone (CVP-022), and messages
+sealed with a sender key are signed with Ed25519 alone (CVP-016), so for those a forger has to
+break only that one.
 
 ## 3. Identity in practice
 
