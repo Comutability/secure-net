@@ -17,8 +17,12 @@ export class SignInError extends Error {
   constructor(code, message, status = 400) { super(message); this.name = "SignInError"; this.code = code; this.status = status; }
 }
 
-/** A home host: a lower-case DNS name of two or more labels, with no port and no IP address. */
-export const hostOk = (h) => typeof h === "string" && h.length <= 253 && HOST_RE.test(h) && !/^[0-9.]+$/.test(h);
+/**
+ * A home host: a lower-case DNS name of two or more labels, with no port and no IP address. URL
+ * parsers treat a host whose last label starts with a digit as IPv4 (including hex forms such as
+ * 0x7f.0x1), and no public top-level domain starts with one, so those are refused.
+ */
+export const hostOk = (h) => typeof h === "string" && h.length <= 253 && HOST_RE.test(h) && !/^[0-9]/.test(h.slice(h.lastIndexOf(".") + 1));
 export const nonceOk = (n) => typeof n === "string" && NONCE_RE.test(n);
 export const pathOk = (p) => typeof p === "string" && PATH_RE.test(p);
 

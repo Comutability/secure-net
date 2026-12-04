@@ -25,10 +25,12 @@ After the first time, the button offers one click: **Continue as alice@chat.exam
 - **Quantum-resistant signatures.**
   - Every sign-in record is signed with both Ed25519 and ML-DSA-65 (CVP-015).
   - Both signatures must verify, so breaking one algorithm alone isn't enough to forge a sign-in.
-- **The home site isn't told where you sign in.**
+- **Your browser doesn't tell the home site where you sign in.**
   - The request travels in the URL fragment, which browsers never send to servers.
   - It is read by a static page.
   - Browsers move between the sites with no `Referer`.
+  - The relying site's server does fetch your public identity record from your home site (see
+    below).
 - **Phishing-resistant by construction.**
   - The answer is bound to the exact site that asked (the audience), to its one challenge, and to
     the browser that started it, with a pre-session cookie against login forgery.
@@ -48,6 +50,11 @@ After the first time, the button offers one click: **Continue as alice@chat.exam
 - **It isn't encryption.**
   - Signing in exchanges only public, signed records.
   - Secure Net's end-to-end encryption is for messages (CVP-016 and CVP-019), not for this step.
+- **It doesn't hide the sign-in from the home site's server logs.**
+  - The relying site's server fetches your public identity record from your home site twice, at
+    the start and at the end.
+  - The home site can see that request: the server's address, the time and its headers. From
+    that it can often work out which site you signed in to, and when.
 - **It trusts the home site to publish the right device list.**
   - A home site that is compromised, or acting maliciously, could add a device of its own and
     sign in as its members.
@@ -122,6 +129,11 @@ You need:
   - Rows look like `{ nonce, browserHash, actorId, seq, handle, home, expiresAt }`.
   - Clear expired rows from time to time.
 - **Rate-limit `start`.** It fetches from other sites, so limit it per address (and in total).
+- **Run `start` and `complete` where they can't reach your private network.**
+  - The kit refuses IP addresses (including hex forms), ports and plain-http homes.
+  - It caps each response at 64 KB as it is read, and refuses redirects.
+  - It can't stop a public name that resolves to a private address. Give the process egress that
+    can't reach internal services, as serverless platforms such as Cloudflare Workers already do.
 - **Announce your policy.** Publish your `policy` in your site document, so other sites know whose
   sign-ins you accept.
 

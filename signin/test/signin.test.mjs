@@ -115,6 +115,28 @@ test("site policy, bad handles and non-Secure Net sites", async () => {
   assert.throws(() => createRelyingSite({ origin: "http://cards.example", secureNet, store: memoryStore() }), { code: "CONFIG" });
 });
 
+test("hex and other IPv4 forms are refused as homes, and huge home responses are cut off", async () => {
+  for (const bad of ["alice@0x7f.0x1", "alice@0xa9.0xfe.0xa9.0xfe", "alice@example.0x1", "alice@a.1e"]) assert.throws(() => parseHandle(bad), SignInError, bad);
+  assert.equal(parseHandle("alice@1chat.example.org").host, "1chat.example.org");
+  const huge = () => new Response(new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(16384).fill(32)); } }), { status: 200 });
+  let pulled = 0;
+  const fetch = async () => { pulled++; return huge(); };
+  const site = createRelyingSite({ origin: ORIGIN, secureNet, store: memoryStore(), fetch });
+  await assert.rejects(site.start(`alice@${HOME}`), { code: "TOO_LARGE" });
+  assert.equal(pulled, 1);
+  const declared = createRelyingSite({ origin: ORIGIN, secureNet, store: memoryStore(), fetch: async () => new Response("{}", { status: 200, headers: { "content-length": "999999" } }) });
+  await assert.rejects(declared.start(`alice@${HOME}`), { code: "TOO_LARGE" });
+});
+
+test("the memory store prunes expired challenges as new ones arrive", async () => {
+  const store = memoryStore(), t = Date.now();
+  await store.save({ nonce: "old1", browserHash: "h", expiresAt: t - 1000 });
+  await store.save({ nonce: "old2", browserHash: "h", expiresAt: t - 1 });
+  await store.save({ nonce: "live", browserHash: "h", expiresAt: t + 600000 });
+  assert.equal(store.size(), 1);
+  assert.equal((await store.take("live", "h")).nonce, "live");
+});
+
 test("the home page refuses requests whose return address points elsewhere", () => {
   const nonce = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY";
   const hash = (o) => "#" + new URLSearchParams({ audience: ORIGIN, nonce, return: ORIGIN + "/secure-net/return", ...o });

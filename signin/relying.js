@@ -16,6 +16,27 @@ const enc = new TextEncoder();
 const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
 const sha256 = async (s) => hex(await crypto.subtle.digest("SHA-256", enc.encode(s)));
 
+// Read at most MAX_DOC bytes (after any decompression), stopping as soon as the limit is passed,
+// so a hostile home site can't make this server buffer a huge body.
+async function readCapped(res) {
+  const tooLarge = () => new SignInError("TOO_LARGE", "The home site sent more data than allowed.", 502);
+  if (Number(res.headers.get("content-length")) > MAX_DOC) { await res.body?.cancel(); throw tooLarge(); }
+  if (!res.body) return "";
+  const reader = res.body.getReader(), parts = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_DOC) { await reader.cancel(); throw tooLarge(); }
+    parts.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const p of parts) { all.set(p, at); at += p.byteLength; }
+  return new TextDecoder().decode(all);
+}
+
 /**
  * @param {object} o
  * @param {string} o.origin       Your site's https origin, exactly, e.g. "https://cards.example". The audience.
@@ -38,9 +59,8 @@ export function createRelyingSite({ origin, secureNet, store, policy = { signIn:
     try { res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(TIMEOUT_MS) }); }
     catch { throw new SignInError("UNREACHABLE", "The home site could not be reached. It may be offline.", 502); }
     if (res.status === 404) return null;
-    if (!res.ok) throw new SignInError("UNREACHABLE", `The home site answered with an error (${res.status}).`, 502);
-    const text = await res.text();
-    if (text.length > MAX_DOC) throw new SignInError("TOO_LARGE", "The home site sent more data than allowed.", 502);
+    if (!res.ok) { await res.body?.cancel(); throw new SignInError("UNREACHABLE", `The home site answered with an error (${res.status}).`, 502); }
+    const text = await readCapped(res);
     try { return JSON.parse(text); } catch { throw new SignInError("BAD_HOME", "The home site didn't send a Secure Net record.", 502); }
   }
 
