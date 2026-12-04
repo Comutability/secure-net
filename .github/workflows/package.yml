@@ -74,7 +74,7 @@ jobs:
         working-directory: out/tree
         run: |
           sha256sum -c SHA256SUMS
-          for f in pkg/web/secure_net_wasm.js pkg/web/secure_net_wasm_bg.wasm pkg/node/secure_net_wasm.js pkg/node/secure_net_wasm_bg.wasm package.json README.md LICENSE SOURCE; do
+          for f in pkg/web/secure_net_wasm.js pkg/web/secure_net_wasm_bg.wasm pkg/node/secure_net_wasm.js pkg/node/secure_net_wasm_bg.wasm pkg/node/package.json package.json README.md LICENSE SOURCE; do
             [ -s "$f" ] || { echo "Missing required file: $f"; exit 1; }
           done
           # Everything in the tree is listed in SHA256SUMS (apart from SHA256SUMS and SOURCE), and nothing else.
@@ -88,9 +88,13 @@ jobs:
           TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           BUILT: ${{ github.sha }}
+        shell: bash
         run: |
+          set -o pipefail
           remote="https://x-access-token:${TOKEN}@github.com/${REPO}"
           head=$(git ls-remote "$remote" refs/heads/main | cut -f1)
+          # A failed or empty lookup is an error, not evidence that main moved.
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "Could not read main's head"; exit 1; }
           if [ "$head" != "$BUILT" ]; then echo "main has moved on ($head); not publishing the build of $BUILT"; exit 0; fi
           [ "$(cat out/tree/SOURCE)" = "$BUILT" ] || { echo "SOURCE does not match the commit"; exit 1; }
           cd out/tree
