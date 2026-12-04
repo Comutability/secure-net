@@ -29,7 +29,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    # The name the build uploaded under, so a publish-only retry finds it.
+    outputs:
+      artifact: ${{ steps.name.outputs.artifact }}
     steps:
+      - id: name
+        run: echo "artifact=package-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
@@ -55,7 +60,7 @@ jobs:
           rm -f comutability-secure-net-*.tgz
       - uses: actions/upload-artifact@v4
         with:
-          name: package-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.name.outputs.artifact }}
           path: out
           if-no-files-found: error
           retention-days: 7
@@ -68,7 +73,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: package-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.build.outputs.artifact }}
           path: out
       - name: Check the files are the ones built, and exactly the expected set
         working-directory: out/tree
