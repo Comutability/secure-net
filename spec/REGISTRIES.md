@@ -3,7 +3,7 @@
 Generated from [`registry.json`](registry.json) by `cargo run -p secure-net-tools -- standards --write`. Don't edit this
 file: change `registry.json` through a SNIP (CVP-000, section 7), then regenerate it.
 
-Release 0.8.0.
+Release 0.9.0.
 
 ## Features
 
@@ -35,6 +35,7 @@ Signed with the label `secure-net/<kind>/v1` (CVP-002).
 | Kind | Part | Notes |
 | --- | --- | --- |
 | `actor.document` | [CVP-017](CVP-017-actors.md) |  |
+| `auth.sign-in` | [CVP-017](CVP-017-actors.md) | Provisional SNIP-0012 draft: a device signs in to another site as its actor; not a federation feature advertisement |
 | `commons.block` | [CVP-011](CVP-011-commons-ledger.md) |  |
 | `commons.host` | [CVP-011](CVP-011-commons-ledger.md) |  |
 | `consent.capsule` | CVP-014 |  |

@@ -169,7 +169,7 @@ pub fn call(op: &str, req: &Value) -> Option<Result<Value>> {
 /// The social protocol's operations.
 pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
     use crate::session::keys::Device;
-    use crate::social::{activity as act, actor, delivery as dl, lexicon as lex, repo, vocabulary as voc};
+    use crate::social::{activity as act, actor, delivery as dl, federation as fed, lexicon as lex, repo, vocabulary as voc};
     let device = |k: &str| -> Result<Device> { serde_json::from_value(req[k].clone()).map_err(|e| Error::new("BAD_INPUT", format!("{k}: {e}"))) };
     let now = || int(req, "now");
     let run = || -> Result<Value> {
@@ -190,6 +190,12 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
             "social.verifyActivity" => act::verify_activity(&req["record"], &req["actorDoc"], req["encrypted"] == true, now()?)?,
             "social.verifySessionActivity" => act::verify_session_activity(&req["record"], &req["actorDoc"], s(req, "fromDevice"), now()?)?,
             "social.activityDigest" => json!(act::activity_digest(&req["record"])?),
+            // Draft SNIP-0012 (experimental).
+            "social.signInRecord" => fed::sign_in_record(&device("device")?, s(req, "actor"), s(req, "audience"), s(req, "challenge"), now()?)?,
+            "social.verifySignIn" => fed::verify_sign_in(&req["record"], &req["actorRecord"], s(req, "actorId"), s(req, "audience"), s(req, "challenge"), crate::js::safe_int(&req["minSeq"]).filter(|n| *n >= 1).ok_or_else(|| Error::new("BAD_INPUT", "minSeq: the sequence number pinned when the challenge started"))?, now()?)?,
+            "social.deliveryClass" => json!(fed::delivery_class(&req["envelope"])?),
+            "social.policyProblems" => json!(fed::policy_problems(&req["policy"])),
+            "social.policyDecision" => fed::policy_decision(&req["policy"], match &req["host"] { Value::Null => None, Value::String(h) => Some(h.as_str()), _ => return Err(Error::new("BAD_INPUT", "host must be a string, or null for sealed sending")) }, s(req, "purpose"), s(req, "class"), req["withdrawalOfAccepted"] == true)?,
             "social.lexiconProblems" => json!(lex::lexicon_problems(&req["lexicon"])),
             "social.createLexicon" => lex::create_lexicon(&key(req, "account")?, &req["body"])?,
             "social.verifyLexicon" => lex::verify_lexicon(&req["record"], &req["actorDoc"], crate::js::safe_int(&req["minRevision"]).unwrap_or(0))?,
