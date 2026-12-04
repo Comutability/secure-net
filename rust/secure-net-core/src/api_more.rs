@@ -204,7 +204,15 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
             "identity.resolve" => {
 // The actor id the receiver asked for is required: a log is only ever checked for someone.
                 let expect = req["expect"].as_str().ok_or_else(|| Error::new("BAD_INPUT", "expect: the actor id this log should belong to"))?;
-                let log = idl::verify_log_for(list(req, "ops"), Some(expect))?;
+                // Preferably one list per source (`sources`), so one bad source is left out instead
+                // of making the whole merge unreadable.
+                let (log, source_notes) = match req["sources"].as_array() {
+                    Some(srcs) => {
+                        let lists: Vec<&[Value]> = srcs.iter().map(|v| v.as_array().map(Vec::as_slice).unwrap_or(&[])).collect();
+                        idl::verify_sources(&lists, expect)?
+                    }
+                    None => (idl::verify_log_for(list(req, "ops"), Some(expect))?, vec![]),
+                };
                 let (times, liars) = idl::receipt_times(list(req, "receipts"), &req["siteKeys"], &log.actor);
                 let mut out = idl::resolve(&log, &times, req);
                 if !liars.is_empty() {
@@ -212,6 +220,9 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
                 }
                 if log.dropped > 0 {
                     out["dropped"] = json!(log.dropped);
+                }
+                if !source_notes.is_empty() {
+                    out["sourceNotes"] = json!(source_notes);
                 }
                 out
             }

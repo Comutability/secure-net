@@ -24,12 +24,18 @@ const HOUR_MS: i64 = 3_600_000;
 /// How deep a log may grow (its highest seq), and how many operations a receiver keeps.
 const MAX_OPS: usize = 1000;
 /// A receiver reads at most `MAX_RAW` entries and accepts at most `MAX_INPUT` operations that check
-/// out (signatures included), so three hosts' full logs (under 4,900 each) always fit together.
+/// out (signatures included), so three hosts' full logs (at most `HOST_MAX` each) always fit together.
 const MAX_INPUT: usize = 16_000;
+/// The most operations a host following SNIP-0013 ever serves for one identity: `HOST_TOTAL`, plus
+/// one genesis spelling stored with its child at the limit, plus at most 1,000 one-operation
+/// recovery branches past it. A source serving more is not following the rules (`verify_sources`).
+pub const HOST_MAX: usize = 4_901;
+/// The smallest lifetime limit a host may choose.
+const MIN_HOST_TOTAL: usize = 100;
 const MAX_RAW: usize = 50_000;
 /// Hosts: at most this many operations stored over an identity's whole life, whatever is followed.
 /// Past it, a host keeps only one-operation recovery branches, each forking earlier than every
-/// operation it kept past the limit, so at most 1,000 more (under 4,900 in all), and a recovery
+/// operation it kept past the limit, so at most 1,000 more (`HOST_MAX` in all), and a recovery
 /// from before a takeover always has room.
 const HOST_TOTAL: usize = 3_900;
 const LINK_TYPES: [&str; 4] = ["activitypub", "atproto", "web", "secure-net"];
@@ -267,6 +273,10 @@ pub fn verify_log_for(ops: &[Value], expect: Option<&str>) -> Result<Log> {
         if !log.nodes.contains_key(log.canon(prev)) || log.add(id, op).is_err() {
             log.dropped += 1;
         }
+        // Stop checking signatures as soon as the limit is passed.
+        if log.nodes.len() > MAX_INPUT {
+            break;
+        }
     }
     // Only operations that check out count, so junk and repeats can't push a log over the limit.
     if log.nodes.len() > MAX_INPUT {
@@ -276,6 +286,45 @@ pub fn verify_log_for(ops: &[Value], expect: Option<&str>) -> Result<Log> {
         n.children.sort();
     }
     Ok(log)
+}
+
+/// Check what several sources serve for `expect`, one source at a time, and merge them in the order
+/// given (SNIP-0013 section 3.1, "Receivers"): the hosts named at the head this receiver follows (or
+/// at the genesis, on first contact) in their listed order, then witnesses. A source whose log
+/// doesn't check out, or that serves more than a host following SNIP-0013 ever holds (`HOST_MAX`),
+/// is left out; so is a source that would take the merged log past `MAX_INPUT`. Only operations that
+/// checked out are merged. Returns the merged log and a note for every source left out.
+pub fn verify_sources(sources: &[&[Value]], expect: &str) -> Result<(Log, Vec<String>)> {
+    let mut merged: Vec<Value> = vec![];
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut notes = vec![];
+    for (i, src) in sources.iter().enumerate() {
+        let log = match verify_log_for(src, Some(expect)) {
+            Ok(l) => l,
+            Err(e) => {
+                notes.push(format!("Source {} left out: {}", i + 1, e.message));
+                continue;
+            }
+        };
+        let ops = log.ops();
+        if ops.len() > HOST_MAX {
+            notes.push(format!("Source {} left out: it serves {} operations, more than a host following SNIP-0013 ever holds", i + 1, ops.len()));
+            continue;
+        }
+        let fresh: Vec<(String, Value)> = ops.into_iter().filter_map(|o| record_id(&o).ok().map(|id| (id, o))).filter(|(id, _)| !seen.contains(id)).collect();
+        if seen.len() + fresh.len() > MAX_INPUT {
+            notes.push(format!("Source {} left out: it would take the merged log past {MAX_INPUT} operations", i + 1));
+            continue;
+        }
+        for (id, o) in fresh {
+            seen.insert(id);
+            merged.push(o);
+        }
+    }
+    if merged.is_empty() {
+        return Err(err("BAD_LOG", format!("No source served a usable log. {}", notes.join(" "))));
+    }
+    Ok((verify_log_for(&merged, Some(expect))?, notes))
 }
 
 /// The genesis: the one valid genesis (for `expect`, if given). Every genesis with that body is the
@@ -430,7 +479,7 @@ pub fn host_append(stored: &[Value], head: Option<&str>, incoming: &[Value], act
 /// As `host_append`, with a smaller lifetime limit than SNIP-0013's 3,900 (for hosts that keep less;
 /// a larger one is capped at 3,900). The same limit must be used every time for one identity.
 pub fn host_append_within(stored: &[Value], head: Option<&str>, incoming: &[Value], actor: &str, total: usize) -> Result<Hosted> {
-    let total = total.clamp(MAX_OPS.min(100), HOST_TOTAL);
+    let total = total.clamp(MIN_HOST_TOTAL, HOST_TOTAL);
     if incoming.len() > MAX_INCOMING {
         return Err(err("BAD_INPUT", format!("At most {MAX_INCOMING} operations at a time")));
     }

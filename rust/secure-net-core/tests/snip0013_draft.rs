@@ -688,3 +688,24 @@ fn sixth_review_findings() {
     let out = resolve(&[&p.genesis, &stolen, &recovery], &[], &sites, json!({ "choice": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }));
     assert!(out["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("couldn't be applied")));
 }
+
+/// Seventh review: receivers check each source separately and leave out a bad one, instead of
+/// letting it make the merged log unreadable.
+#[test]
+fn sources_are_checked_one_at_a_time() {
+    let p = person();
+    let other = person();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    let (stolen, recovery) = takeover(&p);
+    let out = raw(json!({ "op": "identity.resolve", "expect": actor, "receipts": [], "siteKeys": {},
+        "sources": [[p.genesis, stolen], [other.genesis], [p.genesis, recovery], []] }))
+    .unwrap();
+    let notes = out["sourceNotes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[0].as_str().unwrap().starts_with("Source 2 left out"));
+    // Both branches from the two good sources are there to judge.
+    assert_eq!(out["status"], "manual");
+    assert_eq!(out["candidates"].as_array().unwrap().len(), 2);
+    // Nothing usable at all is an error, not an empty answer.
+    assert!(raw(json!({ "op": "identity.resolve", "expect": actor, "sources": [[other.genesis]] })).is_err());
+}
