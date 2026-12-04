@@ -23,9 +23,15 @@ pub const RECEIPT: &str = "actor.receipt";
 const HOUR_MS: i64 = 3_600_000;
 /// How deep a log may grow (its highest seq), and how many operations a receiver keeps.
 const MAX_OPS: usize = 1000;
-/// The most distinct, well-formed operations a receiver checks; it reads at most `MAX_RAW` entries.
-const MAX_INPUT: usize = 5_000;
-const MAX_RAW: usize = 20_000;
+/// A receiver reads at most `MAX_RAW` entries and accepts at most `MAX_INPUT` operations that check
+/// out (signatures included), so three hosts' full logs (under 4,900 each) always fit together.
+const MAX_INPUT: usize = 16_000;
+const MAX_RAW: usize = 50_000;
+/// Hosts: at most this many operations stored over an identity's whole life, whatever is followed.
+/// Past it, a host keeps only one-operation recovery branches, each forking earlier than every
+/// operation it kept past the limit, so at most 1,000 more (under 4,900 in all), and a recovery
+/// from before a takeover always has room.
+const HOST_TOTAL: usize = 3_900;
 const LINK_TYPES: [&str; 4] = ["activitypub", "atproto", "web", "secure-net"];
 const OP_FIELDS: [&str; 12] = ["v", "prev", "seq", "account", "recovery", "window", "handles", "hosts", "links", "issued", "end", "from"];
 /// Priority of the account key: lower than every recovery key (recovery key `i` has priority `i`).
@@ -235,7 +241,8 @@ pub fn verify_log(ops: &[Value]) -> Result<Log> {
 /// Check a log for the actor `expect` (if given). Operations that don't check out are left out
 /// (`Log::dropped`) rather than making the whole log unreadable, so one bad source can't poison a
 /// receiver that merges what several hosts serve. Nothing valid is ever pruned: limits on size are
-/// the hosts' job (`host_append`); a receiver refuses more than 5,000 distinct operations.
+/// the hosts' job (`host_append`); a receiver refuses more than 16,000 operations that check out
+/// (junk and duplicates don't count), and reads at most 50,000 entries.
 pub fn verify_log_for(ops: &[Value], expect: Option<&str>) -> Result<Log> {
     if ops.is_empty() || ops.len() > MAX_RAW {
         return Err(err("BAD_LOG", format!("At most {MAX_RAW} entries")));
@@ -250,18 +257,20 @@ pub fn verify_log_for(ops: &[Value], expect: Option<&str>) -> Result<Log> {
             None => dropped += 1,
         }
     }
-    // Counted after duplicates and junk are removed, so repeats can't push a log over the limit.
-    if by_id.len() > MAX_INPUT {
-        return Err(err("BAD_LOG", format!("More than {MAX_INPUT} distinct operations; a host following SNIP-0013 never serves that many")));
-    }
     let mut log = start(&by_id, expect)?;
     log.dropped += dropped;
     let mut rest: Vec<(i64, &String, &&Value)> = by_id.iter().filter(|(id, _)| !log.nodes.contains_key(*id) && !log.aliases.contains_key(*id)).map(|(id, op)| (safe_int(&op["body"]["seq"]).unwrap_or(0), id, op)).collect();
     rest.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     for (_, id, op) in rest {
-        if log.add(id, op).is_err() {
+        // An operation whose parent isn't here is dropped before any signature is checked.
+        let prev = op["body"]["prev"].as_str().unwrap_or_default();
+        if !log.nodes.contains_key(log.canon(prev)) || log.add(id, op).is_err() {
             log.dropped += 1;
         }
+    }
+    // Only operations that check out count, so junk and repeats can't push a log over the limit.
+    if log.nodes.len() > MAX_INPUT {
+        return Err(err("BAD_LOG", format!("More than {MAX_INPUT} valid operations; three hosts following SNIP-0013 never serve that many")));
     }
     for n in log.nodes.values_mut() {
         n.children.sort();
@@ -415,6 +424,13 @@ impl Log {
 /// A host moves its head onto a recovery branch only when its app decides to (`resolve`, or the
 /// person's decision), by passing that branch's tip as `head`; the branch is then its main chain.
 pub fn host_append(stored: &[Value], head: Option<&str>, incoming: &[Value], actor: &str) -> Result<Hosted> {
+    host_append_within(stored, head, incoming, actor, HOST_TOTAL)
+}
+
+/// As `host_append`, with a smaller lifetime limit than SNIP-0013's 3,900 (for hosts that keep less;
+/// a larger one is capped at 3,900). The same limit must be used every time for one identity.
+pub fn host_append_within(stored: &[Value], head: Option<&str>, incoming: &[Value], actor: &str, total: usize) -> Result<Hosted> {
+    let total = total.clamp(MAX_OPS.min(100), HOST_TOTAL);
     if incoming.len() > MAX_INCOMING {
         return Err(err("BAD_INPUT", format!("At most {MAX_INCOMING} operations at a time")));
     }
@@ -492,6 +508,16 @@ pub fn host_append(stored: &[Value], head: Option<&str>, incoming: &[Value], act
         }
         let priority = signer_priority(op, &log.nodes[&prev].record["body"]);
         let recovery = priority.is_some_and(|p| p < ACCOUNT);
+        // Past the lifetime limit, only a one-operation recovery branch that forks earlier than
+        // every operation kept past the limit (see HOST_TOTAL).
+        if ops.len() >= total {
+            let past: i64 = ops[total.min(ops.len())..].iter().filter_map(|o| safe_int(&o["body"]["seq"])).min().unwrap_or(i64::MAX);
+            let ok = recovery && main.contains(&prev) && prev != head && log.seq_of(&prev) + 1 < past && log.check(op).is_ok();
+            if !ok {
+                refused.push(id);
+                continue;
+            }
+        }
         let forks: Vec<String> = main.iter().filter(|m| log.nodes[*m].children.iter().any(|ch| !main.contains(ch) && log.nodes[ch].priority < ACCOUNT)).cloned().collect();
         let kind = if prev == head {
             Some("extend")
@@ -686,14 +712,18 @@ fn judge(log: &Log, f: &Value, r: &str, others: &[String], times: &HashMap<(Stri
     // Delays run from the first time any counted site saw any of the replaced operations. A site
     // that missed the replaced branch, or was shown it late, can't make a late recovery look early;
     // a site backdating its receipt only makes delays longer, which goes to the person.
-    let Some(tb) = sites.iter().flat_map(|s| others.iter().filter_map(move |b| times.get(&(s.clone(), b.clone())))).min().copied() else {
+    // Everything on the replaced branches counts as replaced, not only their first operations.
+    let replaced: Vec<String> = others.iter().flat_map(|b| log.subtree(b)).collect();
+    let first_seen = |s: &String| replaced.iter().filter_map(|b| times.get(&(s.clone(), b.clone()))).min().copied();
+    let Some(tb) = sites.iter().filter_map(first_seen).min() else {
         return Verdict::Manual("No counted site saw the operations the recovery would replace".into());
     };
     for s in &sites {
-        let saw_replaced = others.iter().any(|b| times.contains_key(&(s.clone(), b.clone())));
-        if let (true, Some(tr)) = (saw_replaced, times.get(&(s.clone(), r.to_string()))) {
+        let own = first_seen(s);
+        if let (Some(own), Some(tr)) = (own, times.get(&(s.clone(), r.to_string()))) {
             let tr = *tr;
-            if tr < tb {
+            // A site's own receipts must be in order too, not only against the earliest site's.
+            if tr < tb || tr < own {
                 notes.push(format!("{s} reports the recovery before the operation it replaces, and is left out"));
             } else {
                 let d = by_domain.entry(registrable_domain(s)).or_insert(tr - tb);
@@ -734,8 +764,10 @@ pub fn resolve(log: &Log, times: &HashMap<(String, String), i64>, o: &Value) -> 
         Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
         _ => vec![],
     };
+    // A decision naming an operation this log doesn't hold is reported, never silently ignored.
+    let missing: Vec<&str> = choices.iter().copied().filter(|c| !log.contains(c)).collect();
     let choices: Vec<&str> = choices.into_iter().filter(|c| log.contains(c)).map(|c| log.canon(c)).collect();
-    let mut notes = vec![];
+    let mut notes: Vec<String> = missing.iter().map(|m| format!("The decision for {m} couldn't be applied: this log doesn't hold it")).collect();
     let mut replaced: Vec<String> = vec![];
     let mut status = "ok";
     let mut conflicts: Vec<Value> = vec![];

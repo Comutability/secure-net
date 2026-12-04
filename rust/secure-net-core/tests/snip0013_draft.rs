@@ -589,3 +589,97 @@ fn hosts_notice_refused_takeovers() {
     let out = ok(json!({ "op": "identity.hostAppend", "stored": out["ops"], "head": out["head"], "incoming": [forged], "actor": actor }));
     assert_eq!(out["noticed"], json!([]), "only valid operations are noticed");
 }
+
+/// Sixth-round review and CodeRabbit: a lifetime host limit that survives following a recovery,
+/// only valid operations count at receivers, and per-site receipt checks.
+#[test]
+fn sixth_review_findings() {
+    let p = person();
+    let sites = Sites::new();
+    let actor = ok(json!({ "op": "identity.actorId", "genesis": p.genesis })).as_str().unwrap().to_string();
+    let append = |stored: &Value, head: &Value, incoming: Vec<Value>| ok(json!({ "op": "identity.hostAppend", "stored": stored, "head": head, "incoming": incoming, "actor": actor, "totalLimit": 100 }));
+    let next = |signer: &Value, prev: &Value, changes: Value| ok(json!({ "op": "identity.next", "signer": signer, "prev": prev, "changes": changes, "now": T0 + H }));
+    let fresh = || ok(json!({ "op": "createAccount" }));
+
+    // B1. The thief takes over, names its own recovery key, and gets a host to follow a recovery
+    // it signed itself; the host's lifetime limit still holds.
+    let (a1, k1) = (fresh(), fresh());
+    let t1 = next(&p.account, &p.genesis, json!({ "account": a1["publicKey"], "recovery": [k1["publicKey"]] }));
+    let mut chain = vec![t1.clone()];
+    for i in 0..60 {
+        let prev = chain.last().unwrap().clone();
+        chain.push(next(&a1, &prev, json!({ "window": 24 + i })));
+    }
+    let mut incoming = vec![p.genesis.clone()];
+    incoming.extend(chain.iter().cloned());
+    let out = append(&json!([]), &Value::Null, incoming);
+    let a2 = fresh();
+    let x = next(&k1, &t1, json!({ "account": a2["publicKey"] }));
+    let out = append(&out["ops"], &out["head"], vec![x.clone()]);
+    // The host's app decides to follow X; its limit doesn't start again.
+    let mut more = vec![];
+    let mut prev = x.clone();
+    for i in 0..80 {
+        let n = next(&a2, &prev, json!({ "window": 100 + i }));
+        more.push(n.clone());
+        prev = n;
+    }
+    let out = append(&out["ops"], &json!(id_of(&x)), more);
+    assert_eq!(out["ops"].as_array().unwrap().len(), 100, "the lifetime limit holds after following a recovery");
+    // The owner's recovery from before the takeover is still kept past the limit.
+    let r = ok(json!({ "op": "identity.next", "signer": p.recovery, "prev": p.genesis, "changes": { "account": fresh()["publicKey"] }, "now": T0 + 2 * H }));
+    let out = append(&out["ops"], &out["head"], vec![r.clone()]);
+    assert!(out["ops"].as_array().unwrap().iter().any(|o| id_of(o) == id_of(&r)));
+    // But nothing else is, past the limit.
+    let late = next(&k1, &t1, json!({ "account": fresh()["publicKey"], "window": 30 }));
+    let out2 = append(&out["ops"], &out["head"], vec![late]);
+    assert_eq!(out2["ops"].as_array().unwrap().len(), out["ops"].as_array().unwrap().len());
+
+    // B2. A different takeover at each host: merged as they are (within the receiver's limit),
+    // each host's receipt for its own takeover counts, and the recovery is accepted.
+    let ta = next(&p.account, &p.genesis, json!({ "account": fresh()["publicKey"], "recovery": [] }));
+    let tb = next(&p.account, &p.genesis, json!({ "account": fresh()["publicKey"], "recovery": [], "window": 25 }));
+    let tc = next(&p.account, &p.genesis, json!({ "account": fresh()["publicKey"], "recovery": [], "window": 26 }));
+    let rr = id_of(&r);
+    let receipts: Vec<Value> = [
+        sites.receipts(&actor, &id_of(&ta), &[T0 + H]),
+        vec![ok(json!({ "op": "identity.receipt", "siteKey": sites.0[1], "site": HOSTS[1], "actor": actor, "operation": id_of(&tb), "seen": T0 + H }))],
+        vec![ok(json!({ "op": "identity.receipt", "siteKey": sites.0[2], "site": HOSTS[2], "actor": actor, "operation": id_of(&tc), "seen": T0 + H }))],
+        sites.receipts(&actor, &rr, &[T0 + 11 * H, T0 + 11 * H, T0 + 11 * H]),
+    ]
+    .concat();
+    let out = resolve(&[&p.genesis, &ta, &tb, &tc, &r], &receipts, &sites, json!({}));
+    assert_eq!(out["status"], "recovered");
+    // Junk without keys doesn't count toward the receiver's limit.
+    let mut flood = vec![p.genesis.clone(), r.clone()];
+    for i in 0..2000 {
+        let mut j = ta.clone();
+        j["body"]["window"] = json!(24 + (i % 600));
+        j["body"]["issued"] = json!(T0 + i);
+        flood.push(j);
+    }
+    let refs: Vec<&Value> = flood.iter().collect();
+    let out = resolve(&refs, &[], &sites, json!({}));
+    assert_eq!(out["head"], rr.as_str());
+
+    // A site whose own receipts are out of order is left out, even if another site saw the
+    // replaced operation earlier.
+    let (stolen, recovery) = takeover(&p);
+    let (s, rv) = (id_of(&stolen), id_of(&recovery));
+    let mixed: Vec<Value> = [sites.receipts(&actor, &s, &[T0, T0 + H, T0 + 20 * H]), sites.receipts(&actor, &rv, &[T0 + 10 * H, T0 + 10 * H, T0 + 15 * H])].concat();
+    assert_eq!(resolve(&[&p.genesis, &stolen, &recovery], &mixed, &sites, json!({}))["status"], "manual");
+    // A site that saw only a later operation on the replaced branch still counts.
+    let a4 = fresh();
+    let s2 = next(&p.account, &p.genesis, json!({ "account": a4["publicKey"], "recovery": [] }));
+    let s3 = next(&a4, &s2, json!({ "window": 40 }));
+    let partial: Vec<Value> = [
+        sites.receipts(&actor, &id_of(&s2), &[T0 + H, T0 + H]),
+        vec![ok(json!({ "op": "identity.receipt", "siteKey": sites.0[2], "site": HOSTS[2], "actor": actor, "operation": id_of(&s3), "seen": T0 + 2 * H }))],
+        sites.receipts(&actor, &rv, &[T0 + 11 * H, T0 + 11 * H, T0 + 11 * H]),
+    ]
+    .concat();
+    assert_eq!(resolve(&[&p.genesis, &s2, &s3, &recovery], &partial, &sites, json!({}))["status"], "recovered");
+    // A decision naming an operation the log doesn't hold is reported.
+    let out = resolve(&[&p.genesis, &stolen, &recovery], &[], &sites, json!({ "choice": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }));
+    assert!(out["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("couldn't be applied")));
+}
