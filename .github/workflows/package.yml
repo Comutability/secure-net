@@ -78,7 +78,7 @@ jobs:
             [ -s "$f" ] || { echo "Missing required file: $f"; exit 1; }
           done
           # Everything in the tree is listed in SHA256SUMS (apart from SHA256SUMS and SOURCE), and nothing else.
-          find . -type f ! -name SHA256SUMS ! -name SOURCE | sed 's|^\./||' | sort > "$RUNNER_TEMP/actual"
+          find . -type f ! -path ./SHA256SUMS ! -path ./SOURCE | sed 's|^\./||' | sort > "$RUNNER_TEMP/actual"
           awk '{print $2}' SHA256SUMS | sort > "$RUNNER_TEMP/listed"
           diff "$RUNNER_TEMP/actual" "$RUNNER_TEMP/listed"
       # If main moves between this check and the push, the branch can briefly hold this (older,
