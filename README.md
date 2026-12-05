@@ -11,6 +11,21 @@ backend, database or host.
 **Status: draft.** Nothing here has had a human cryptographic review yet. Don't rely on it for
 anything that matters until it has.
 
+## Start here
+
+- **New to Secure Net?** Read [Start here](docs/README.md), then [How Secure Net works](docs/HOW_IT_WORKS.md).
+  Together they cover what exists, what's protected and what isn't, and how people, developers and
+  site operators use it.
+- **Building something?** Read [Build an independent application](docs/ADOPTING_SECURE_NET.md) and
+  [Sign in with Secure Net](signin/README.md).
+- **Reviewing or proposing?** See [the specifications](spec/README.md), [the proposals](snips/README.md)
+  and [GOVERNANCE.md](GOVERNANCE.md).
+
+In one line: **platforms run identities, people own them** (their keys never leave their devices),
+**and Secure Net carries what they send**, end to end encrypted and quantum-resistant, through each
+site's inbox and outbox. Public posts are signed rather than encrypted, and sites still see some
+metadata; [How Secure Net works](docs/HOW_IT_WORKS.md#2-whats-protected-and-what-isnt) lists it.
+
 ## What's in it
 
 | Module (`secure_net_core::`) | What it does | Spec |
