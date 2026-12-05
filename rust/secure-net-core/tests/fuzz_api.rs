@@ -207,3 +207,23 @@ fn a_signature_has_one_spelling() {
     }
     assert_eq!(verified, 1, "only the canonical spelling verifies");
 }
+
+#[test]
+fn a_revocation_counts_however_it_is_spelled() {
+    let now = 1_800_000_000_000i64;
+    let grantor = ok(json!({ "op": "createAccount" }));
+    let grant = json!({ "audience": ["bob"], "actions": ["read"], "resource": "photos", "expires": "2030-01-01T00:00:00.000Z" });
+    let capsule = ok(json!({ "op": "consent.grant", "grant": grant, "key": grantor, "now": now }));
+    let revocation = ok(json!({ "op": "consent.revoke", "capsule": capsule, "key": grantor, "reason": "", "now": now }));
+    // Re-spell the revocation's signature: the last character's unused bits.
+    let value = revocation["sig"]["value"].as_str().unwrap().to_string();
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let last = alphabet.find(value.chars().last().unwrap()).unwrap();
+    let other = last ^ 1;
+    let mut respelled = revocation.clone();
+    respelled["sig"]["value"] = json!(format!("{}{}", &value[..value.len() - 1], &alphabet[other..other + 1]));
+    let check = |revocations: Value| ok(json!({ "op": "consent.check", "capsule": capsule, "grantorPub": grantor["publicKey"], "actor": "bob", "action": "read", "resource": "photos", "now": now + 1, "revocations": revocations }));
+    assert_eq!(check(json!([]))["allowed"], json!(true));
+    assert_eq!(check(json!([revocation]))["allowed"], json!(false));
+    assert_eq!(check(json!([respelled]))["allowed"], json!(false), "a re-spelled revocation still revokes");
+}
