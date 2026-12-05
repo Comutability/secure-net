@@ -78,6 +78,11 @@ and a signature is
 { "kid": <signer's key id>, "alg": "Ed25519" | "Ed25519+ML-DSA-65", "value": <base64url>, "pq": <base64url>? }
 ```
 
+`value` and `pq` MUST be canonical base64url: the one spelling an encoder produces, so the unused
+bits of the last character are zero. Receivers MUST refuse a signature spelled any other way.
+Otherwise one signature has several spellings, and a record's id (below), which covers its
+signature, could be changed without changing what was signed.
+
 The **signed bytes** are the UTF-8 of `secure-net/<kind>/v1`, the byte `0x0a`, then the canonical
 bytes of the body. Including the kind means a signature for one kind of record can never be
 replayed as another.

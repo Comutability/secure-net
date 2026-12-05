@@ -154,6 +154,11 @@ pub fn verify_mldsa(sig: &str, bytes: &[u8], public: &str) -> bool {
 /// what is required, never the signature: a quantum-resistant key's records need both halves.
 pub fn check_signature(record: &Value, sig: &Value, public_key: &str) -> bool {
     let (Some(value), Some(kid), Some(alg)) = (sig["value"].as_str(), sig["kid"].as_str(), sig["alg"].as_str()) else { return false };
+    // One spelling per signature (CVP-002 section 3): otherwise a record's id, which covers its
+    // signature, could be changed without changing what was signed.
+    if !crate::bytes::is_canonical_b64u(value) || sig["pq"].as_str().is_some_and(|pq| !crate::bytes::is_canonical_b64u(pq)) {
+        return false;
+    }
     if key_id(public_key).ok().as_deref() != Some(kid) {
         return false;
     }
