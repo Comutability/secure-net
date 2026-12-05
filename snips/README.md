@@ -24,7 +24,7 @@ in the reference code ahead of review, as experimental features that are off by 
 | [0011](SNIP-0011.md) | Privacy disclosure, local social controls and privacy-preserving capabilities | Draft | |
 | [0012](SNIP-0012.md) | Site content policy, signing in with a Secure Net identity, cross-site interactions | Draft | Experimental (0.9.0, and `signin/` in 0.10.0) |
 | [0013](SNIP-0013.md) | Lasting identity: stable actor ids, recovery keys, identity logs | Draft, decisions recorded | Experimental reference code under review in pull request #35 |
-| 0014 | Identity profiles: platforms run identities, people own them, the protocol carries what they send | Draft, in pull request #36 | Text only |
+| [0014](SNIP-0014.md) | Identity profiles: platforms run identities, people own them, the protocol carries what they send | Draft | Text only |
 
 Each proposal's own status line is authoritative; this table is a summary and is updated with
 every proposal.
