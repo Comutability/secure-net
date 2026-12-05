@@ -40,7 +40,7 @@ person a Secure Net identity:
 - **Your own kind of identity** is possible under draft SNIP-0014, still an open pull request
   ([#36](https://github.com/Comutability/secure-net/pull/36)). It must give the protocol a stable actor id, a signed actor document with the
   person's device list, a way to check key changes that doesn't rely on trusting your site,
-  discovery, a mailbox and prekeys, and an end. It's registered through a SNIP. Under the proposal,
+  discovery, a mailbox and prekeys, and an end: a way to retire the identity that receivers can check, so it can never be used again. It's registered through a SNIP. Under the proposal,
   receivers would refuse actor documents whose *profile* they don't recognise (not new contacts:
   any identity of a known profile is fine). Today's receivers ignore the profile field.
 
