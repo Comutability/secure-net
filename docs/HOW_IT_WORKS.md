@@ -21,7 +21,7 @@ Secure Net keeps two things separate.
   own devices. No platform can sign as them or read their private messages.
 - Platforms that want to work together use the **standard identity**. A platform can also define
   its own kind of identity, if it gives the protocol the few things it needs (*proposal*:
-  SNIP-0014, still an open pull request: [#36](https://github.com/Comutability/secure-net/pull/36)).
+  [SNIP-0014](../snips/SNIP-0014.md)).
 
 **Transport** carries what someone sends.
 

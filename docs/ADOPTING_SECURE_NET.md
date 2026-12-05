@@ -37,8 +37,7 @@ person a Secure Net identity:
 - **The standard identity** is the one Commonveil and CardCanvas use: CVP-017 actor documents
   (version 1 today; version 2 with identity logs and recovery keys is proposed in
   [SNIP-0013](../snips/SNIP-0013.md)). Use it unless you have a reason not to.
-- **Your own kind of identity** is possible under draft SNIP-0014, still an open pull request
-  ([#36](https://github.com/Comutability/secure-net/pull/36)). It must give the protocol a stable actor id, a signed actor document with the
+- **Your own kind of identity** is possible under draft [SNIP-0014](../snips/SNIP-0014.md). It must give the protocol a stable actor id, a signed actor document with the
   person's device list, a way to check key changes that doesn't rely on trusting your site,
   discovery, a mailbox and prekeys, and an end: a way to retire the identity that receivers can check, so it can never be used again. It's registered through a SNIP. Under the proposal,
   receivers would refuse actor documents whose *profile* they don't recognise (not new contacts:
