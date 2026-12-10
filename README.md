@@ -11,6 +11,21 @@ backend, database or host.
 **Status: draft.** Nothing here has had a human cryptographic review yet. Don't rely on it for
 anything that matters until it has.
 
+## Start here
+
+- **New to Secure Net?** Read [Start here](docs/README.md), then [How Secure Net works](docs/HOW_IT_WORKS.md).
+  Together they cover what exists, what's protected and what isn't, and how people, developers and
+  site operators use it.
+- **Building something?** Read [Build an independent application](docs/ADOPTING_SECURE_NET.md) and
+  [Sign in with Secure Net](signin/README.md).
+- **Reviewing or proposing?** See [the specifications](spec/README.md), [the proposals](snips/README.md)
+  and [GOVERNANCE.md](GOVERNANCE.md).
+
+In one line: **platforms run identities, people own them** (their keys never leave their devices),
+**and Secure Net carries what they send**, end to end encrypted and quantum-resistant, through each
+site's inbox and outbox. Public posts are signed rather than encrypted, and sites still see some
+metadata; [How Secure Net works](docs/HOW_IT_WORKS.md#2-whats-protected-and-what-isnt) lists it.
+
 ## What's in it
 
 | Module (`secure_net_core::`) | What it does | Spec |
@@ -102,6 +117,16 @@ Two versions kept their number while new work was added on top, so `tag` pins th
 release commits instead: v0.6.0 to `2cef8e8` (the Rust port followed it, and shipped as 0.7.0) and
 v0.7.0 to `e3b1450` (draft SNIP-0007 code followed it, and shipped as 0.8.0). Some documentation
 also landed after 0.3.1 and 0.4.0 without a new number, and is in those tags.
+
+0.10.0 adds **Sign in with Secure Net** (`signin/`), an experimental, unreviewed kit for adding
+one-click sign-in and sign-up with a Secure Net identity to any site, and for letting a site's own
+members sign in elsewhere. It uses the SNIP-0012 reference code and needs no other dependency; see
+[`signin/README.md`](signin/README.md) for what it protects and how to add it.
+
+0.9.0 adds experimental, unreviewed reference code for draft SNIP-0012 (signing in to another
+site with a Secure Net identity, and site content policy): `social.signInRecord`,
+`social.verifySignIn`, `social.deliveryClass`, `social.policyProblems` and `social.policyDecision`.
+SNIP-0012 is not approved.
 
 0.8.0 adds the experimental, unreviewed SNIP-0007 account-transfer primitives (`transfer`) and
 draft SNIP-0008. Neither SNIP is approved; see each proposal's status.

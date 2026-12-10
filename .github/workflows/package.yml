@@ -1,0 +1,127 @@
+name: Package
+# Publishes the WebAssembly npm package (pkg/web and pkg/node), built from the Rust core, so apps
+# and sites can vendor one reviewed build instead of rebuilding or porting it. Nothing goes to npm.
+#
+# - Each push to main that is still main's head adds a commit to the `wasm-package` branch,
+#   holding the package, SHA256SUMS and SOURCE (the main commit it was built from); earlier
+#   packages stay in its history. Fetch with
+#   git clone --depth 1 --branch wasm-package https://github.com/Comutability/secure-net
+#   and check SOURCE and SHA256SUMS. Builds from pull requests are never published.
+# - Consumers that need a particular fix should check SOURCE is that main commit or a later one:
+#   if a newer build fails to publish, the branch keeps the previous (genuine) main build.
+# - Attaching packages to GitHub releases is left for when releases are made.
+#
+# Building and testing run with read-only access and no stored credentials; only the publish
+# job can write, and it runs no project code.
+#
+# Operators: to republish, re-run Package for main's current head, not an older run. To roll the
+# branch back to an earlier package, first disable this workflow and wait for any Package run in
+# progress to finish (or fix main), then restore the earlier commit's tree as a new commit;
+# otherwise an in-flight run can publish over the restore. Runs share
+# one queue, and an older run re-run while the current one waits can take its place and then
+# (correctly) decline to publish a stale build.
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: package-main
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # The name the build uploaded under, so a publish-only retry finds it.
+    outputs:
+      artifact: ${{ steps.name.outputs.artifact }}
+    steps:
+      - id: name
+        run: echo "artifact=package-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
+      - name: wasm-bindgen (the CLI matching Cargo.lock)
+        run: |
+          version=$(awk '/name = "wasm-bindgen"/{getline; print $3}' rust/Cargo.lock | tr -d '"')
+          cargo install --locked wasm-bindgen-cli --version "$version"
+      - name: Known vulnerabilities (the same gate as Test)
+        run: |
+          cargo install --locked cargo-deny --version 0.22.1
+          cargo deny --manifest-path rust/Cargo.toml --config deny.toml check advisories
+      - name: Tests, then build, load and pack
+        run: |
+          cargo test --locked --manifest-path rust/Cargo.toml
+          cargo run --manifest-path rust/Cargo.toml --locked -p secure-net-tools -- package
+          node -e 'const m = require("./pkg/node/secure_net_wasm.js"); const r = JSON.parse(m.call(JSON.stringify({ op: "canonical", value: { b: 1, a: 2 } }))); if (r.ok !== "{\"a\":2,\"b\":1}") process.exit(1); console.log("pkg/node", m.version(), "ok")'
+          npm pack --ignore-scripts --dry-run
+          mkdir -p out/tree
+          cp -r pkg package.json README.md LICENSE out/tree/
+          (cd out/tree && find pkg package.json README.md LICENSE -type f | sort | xargs sha256sum > SHA256SUMS)
+          git rev-parse HEAD > out/tree/SOURCE
+          rm -f comutability-secure-net-*.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: out
+      - name: Check the files are the ones built, and exactly the expected set
+        working-directory: out/tree
+        run: |
+          sha256sum -c SHA256SUMS
+          for f in pkg/web/secure_net_wasm.js pkg/web/secure_net_wasm_bg.wasm pkg/node/secure_net_wasm.js pkg/node/secure_net_wasm_bg.wasm pkg/node/package.json package.json README.md LICENSE SOURCE; do
+            [ -s "$f" ] || { echo "Missing required file: $f"; exit 1; }
+          done
+          # Everything in the tree is listed in SHA256SUMS (apart from SHA256SUMS and SOURCE), and nothing else.
+          find . -type f ! -path ./SHA256SUMS ! -path ./SOURCE | sed 's|^\./||' | sort > "$RUNNER_TEMP/actual"
+          awk '{print $2}' SHA256SUMS | sort > "$RUNNER_TEMP/listed"
+          diff "$RUNNER_TEMP/actual" "$RUNNER_TEMP/listed"
+          # Only the package's own layout may be published.
+          if grep -Ev '^(pkg/(web|node)/[A-Za-z0-9_.-]+|package\.json|README\.md|LICENSE)$' "$RUNNER_TEMP/actual"; then echo "Files outside the package layout (above)"; exit 1; fi
+      # If main moves between this check and the push, the branch can briefly hold this (older,
+      # genuine main) build until the next run publishes; SOURCE always says which commit it is.
+      - name: Update the wasm-package branch (only from main's current head)
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BUILT: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -o pipefail
+          remote="https://x-access-token:${TOKEN}@github.com/${REPO}"
+          head=$(git ls-remote "$remote" refs/heads/main | cut -f1)
+          # A failed or empty lookup is an error, not evidence that main moved.
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "Could not read main's head"; exit 1; }
+          if [ "$head" != "$BUILT" ]; then echo "main has moved on ($head); not publishing the build of $BUILT"; exit 0; fi
+          [ "$(cat out/tree/SOURCE)" = "$BUILT" ] || { echo "SOURCE does not match the commit"; exit 1; }
+          cd out/tree
+          git init -q -b wasm-package
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Build on the previous package commit, so every published package stays in the
+          # branch's history and an exact earlier one can be restored. No force-push: if
+          # another publisher got there first, this push fails instead of overwriting it.
+          if git fetch -q --depth 1 "$remote" wasm-package; then git reset -q --soft FETCH_HEAD; fi
+          git add -A
+          # A retry after a lost acknowledgement finds this exact package already published.
+          if git rev-parse -q --verify HEAD >/dev/null && git diff --cached --quiet; then echo "This package is already the published one"; exit 0; fi
+          git commit -q -m "WebAssembly package built from $BUILT"
+          git push "$remote" HEAD:refs/heads/wasm-package

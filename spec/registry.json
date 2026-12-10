@@ -1,6 +1,6 @@
 {
   "about": "The registries of the Commonveil Protocol (CVP-000, section 7). Normative. Changed only by a SNIP, in the same pull request as the part text and code. rust/secure-net-tools checks the reference code against this file and writes spec/REGISTRIES.md and the index in spec/README.md from it.",
-  "release": "0.8.0",
+  "release": "0.10.0",
   "partStatuses": [
     "Reserved",
     "Draft",
@@ -310,7 +310,8 @@
         "CVP-016"
       ],
       "code": [
-        "rust/secure-net-core/src/social/actor.rs"
+        "rust/secure-net-core/src/social/actor.rs",
+        "rust/secure-net-core/src/social/federation.rs"
       ],
       "vectors": [
         "vectors/cvp-017-v1.json"
@@ -544,6 +545,12 @@
       "name": "actor.document",
       "part": "CVP-017",
       "status": "active"
+    },
+    {
+      "name": "auth.sign-in",
+      "part": "CVP-017",
+      "status": "active",
+      "note": "Provisional SNIP-0012 draft: a device signs in to another site as its actor; not a federation feature advertisement"
     },
     {
       "name": "commons.block",

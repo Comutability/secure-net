@@ -11,4 +11,8 @@ The guide describes the main branch and, clearly marked, proposals that are stil
 requests. Where it and the specification in `spec/` differ, the specification is right: please
 open an issue. Update the edition date on the cover whenever the content changes.
 
+The current edition predates draft SNIP-0013 (lasting identity) and draft SNIP-0014 (identity
+profiles). Until it's updated, [How Secure Net works](../HOW_IT_WORKS.md) is the up-to-date
+summary.
+
 Prepared with an AI assistant at the founder's request. Not independently reviewed.

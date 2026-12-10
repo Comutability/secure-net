@@ -24,7 +24,7 @@ which wins.
 | CVP-014 | Consent capsules | Draft | 1 | `cvp.consent` | `rust/secure-net-core/src/consent.rs` |
 | [CVP-015](CVP-015-quantum-resistance.md) | Quantum resistance and the sealed relay | Draft | 1 | `cvp.sealed-relay`, `cvp.pq-signatures` | `rust/secure-net-core/src/wire/sealed.rs`, `rust/secure-net-core/src/signed.rs` |
 | [CVP-016](CVP-016-sessions.md) | End-to-end sessions: post-quantum handshake, ratchet with encrypted headers, devices, sender keys, new devices | Draft | 2 | `cvp.sessions` | `rust/secure-net-core/src/session/` |
-| [CVP-017](CVP-017-actors.md) | Actors and discovery: self-certifying actor documents and handles | Draft | 1 | `cvp.actors` | `rust/secure-net-core/src/social/actor.rs` |
+| [CVP-017](CVP-017-actors.md) | Actors and discovery: self-certifying actor documents and handles | Draft | 1 | `cvp.actors` | `rust/secure-net-core/src/social/actor.rs`, `rust/secure-net-core/src/social/federation.rs` |
 | [CVP-018](CVP-018-activities.md) | Activities and objects: the ActivityStreams vocabulary, signed on devices | Draft | 1 | `cvp.activities` | `rust/secure-net-core/src/social/vocabulary.rs`, `rust/secure-net-core/src/social/activity.rs` |
 | [CVP-019](CVP-019-delivery.md) | Delivery: public, direct, audience and group envelopes, end to end encrypted; sealed sending | Draft | 2 | `cvp.delivery` | `rust/secure-net-core/src/social/delivery.rs`, `rust/secure-net-core/src/social/site.rs`, `rust/secure-net-core/src/social/client.rs` |
 | [CVP-020](CVP-020-repositories.md) | Repositories and sync: an actor's public activities as a signed, portable, verifiable set | Draft | 1 | `cvp.repos` | `rust/secure-net-core/src/social/repo.rs` |
