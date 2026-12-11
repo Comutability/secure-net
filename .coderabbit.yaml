@@ -1,6 +1,10 @@
+# CodeRabbit is no longer used here (December 2026): its free tier held merges up for hours.
+# Reviews are now by a person or a separate AI agent that didn't write the change.
+# This turns off its automatic reviews until the app is uninstalled from the organisation;
+# then this file can go.
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
-# Review drafts as well as ready-for-review pull requests.
 reviews:
   auto_review:
-    enabled: true
-    drafts: true
+    enabled: false
+    drafts: false
+  review_status: false
