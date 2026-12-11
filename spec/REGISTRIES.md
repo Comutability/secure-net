@@ -3,7 +3,7 @@
 Generated from [`registry.json`](registry.json) by `cargo run -p secure-net-tools -- standards --write`. Don't edit this
 file: change `registry.json` through a SNIP (CVP-000, section 7), then regenerate it.
 
-Release 0.10.0.
+Release 0.11.0.
 
 ## Features
 
@@ -35,6 +35,8 @@ Signed with the label `secure-net/<kind>/v1` (CVP-002).
 | Kind | Part | Notes |
 | --- | --- | --- |
 | `actor.document` | [CVP-017](CVP-017-actors.md) |  |
+| `actor.operation` | [CVP-017](CVP-017-actors.md) | Provisional SNIP-0013 draft (experimental, not accepted): a signed entry in an actor's identity log |
+| `actor.receipt` | [CVP-017](CVP-017-actors.md) | Provisional SNIP-0013 draft (experimental, not accepted): a site's signed record of when it first saw an identity-log operation |
 | `auth.sign-in` | [CVP-017](CVP-017-actors.md) | Provisional SNIP-0012 draft: a device signs in to another site as its actor; not a federation feature advertisement |
 | `commons.block` | [CVP-011](CVP-011-commons-ledger.md) |  |
 | `commons.host` | [CVP-011](CVP-011-commons-ledger.md) |  |
@@ -259,6 +261,7 @@ a change means a new version (CVP-000, 4.4). `<...>` marks a variable part.
 | `secure-net/transfer.report/v1` | Experimental SNIP-0007 recipient-encrypted reconciliation report associated-data domain; draft only, not advertised | CVP-001 |  |
 | `secure-net/transfer.recipient-possession/v1` | Experimental SNIP-0007 domain separation for a sealed device KEM possession challenge, not authenticated account migration | CVP-001 |  |
 | `secure-net/transfer.recipient-possession/v1/verifier` | Experimental SNIP-0007: what a destination stores for the expected possession answer (SHA-256 of this label, a newline and the answer), so stored state is never itself an answer | CVP-001 |  |
+| `secure-net/actor-id/v2` | version 2 actor id: the first 22 base64url characters of SHA-256 of this label, a newline and the canonical genesis body (provisional SNIP-0013 draft) | [CVP-017](CVP-017-actors.md) |  |
 
 ## Protocol identifiers
 

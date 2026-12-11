@@ -169,7 +169,7 @@ pub fn call(op: &str, req: &Value) -> Option<Result<Value>> {
 /// The social protocol's operations.
 pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
     use crate::session::keys::Device;
-    use crate::social::{activity as act, actor, delivery as dl, federation as fed, lexicon as lex, repo, vocabulary as voc};
+    use crate::social::{activity as act, actor, delivery as dl, federation as fed, identity_log as idl, lexicon as lex, repo, vocabulary as voc};
     let device = |k: &str| -> Result<Device> { serde_json::from_value(req[k].clone()).map_err(|e| Error::new("BAD_INPUT", format!("{k}: {e}"))) };
     let now = || int(req, "now");
     let run = || -> Result<Value> {
@@ -196,6 +196,49 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
             "social.deliveryClass" => json!(fed::delivery_class(&req["envelope"])?),
             "social.policyProblems" => json!(fed::policy_problems(&req["policy"])),
             "social.policyDecision" => fed::policy_decision(&req["policy"], match &req["host"] { Value::Null => None, Value::String(h) => Some(h.as_str()), _ => return Err(Error::new("BAD_INPUT", "host must be a string, or null for sealed sending")) }, s(req, "purpose"), s(req, "class"), req["withdrawalOfAccepted"] == true)?,
+            // Draft SNIP-0013 (experimental): identity logs, recovery, handles, WebFinger.
+            "identity.genesis" => idl::genesis(&key(req, "account")?, &req["params"])?,
+            "identity.next" => idl::next(&key(req, "signer")?, &req["prev"], &req["changes"], now()?)?,
+            "identity.actorId" => json!(idl::actor_id(&req["genesis"])?),
+            "identity.receipt" => idl::receipt(&key(req, "siteKey")?, s(req, "site"), s(req, "actor"), s(req, "operation"), crate::js::safe_int(&req["seen"]).map_or_else(now, Ok)?)?,
+            "identity.resolve" => {
+// The actor id the receiver asked for is required: a log is only ever checked for someone.
+                let expect = req["expect"].as_str().ok_or_else(|| Error::new("BAD_INPUT", "expect: the actor id this log should belong to"))?;
+                // Preferably one list per source (`sources`), so one bad source is left out instead
+                // of making the whole merge unreadable.
+                let (log, source_notes) = match req["sources"].as_array() {
+                    Some(srcs) => {
+                        let lists: Vec<&[Value]> = srcs.iter().map(|v| v.as_array().map(Vec::as_slice).unwrap_or(&[])).collect();
+                        idl::verify_sources(&lists, expect)?
+                    }
+                    None => (idl::verify_log_for(list(req, "ops"), Some(expect))?, vec![]),
+                };
+                let (times, liars) = idl::receipt_times(list(req, "receipts"), &req["siteKeys"], &log.actor);
+                let mut out = idl::resolve(&log, &times, req);
+                if !liars.is_empty() {
+                    out["inconsistentSites"] = json!(liars);
+                }
+                if log.dropped > 0 {
+                    out["dropped"] = json!(log.dropped);
+                }
+                if !source_notes.is_empty() {
+                    out["sourceNotes"] = json!(source_notes);
+                }
+                out
+            }
+            "identity.hostAppend" => {
+                let h = match crate::js::safe_int(&req["totalLimit"]) {
+                    Some(t) if t > 0 => idl::host_append_within(list(req, "stored"), req["head"].as_str(), list(req, "incoming"), s(req, "actor"), t.min(3_900) as usize)?,
+                    _ => idl::host_append(list(req, "stored"), req["head"].as_str(), list(req, "incoming"), s(req, "actor"))?,
+                };
+                json!({ "ops": h.ops, "head": h.head, "refused": h.refused, "noticed": h.noticed })
+            }
+            "identity.actorDocument" => idl::actor_document(&key(req, "account")?, &req["resolved"], &req["params"])?,
+            "identity.verifyActor" => idl::verify_actor_document(&req["record"], &req["resolved"])?,
+            "identity.handleCheck" => idl::handle_check(s(req, "handle"), &req["pointer"], &req["resolved"]),
+            "identity.webfinger" => idl::webfinger(s(req, "handle"), s(req, "actorUrl"), req["activitypub"].as_str())?,
+            "identity.verifiedLinks" => idl::verified_links(&req["resolved"], &req["backlinks"]),
+            "identity.verifySignIn" => idl::verify_sign_in(&req["record"], &req["actorRecord"], &req["resolved"], s(req, "audience"), s(req, "challenge"), now()?)?,
             "social.lexiconProblems" => json!(lex::lexicon_problems(&req["lexicon"])),
             "social.createLexicon" => lex::create_lexicon(&key(req, "account")?, &req["body"])?,
             "social.verifyLexicon" => lex::verify_lexicon(&req["record"], &req["actorDoc"], crate::js::safe_int(&req["minRevision"]).unwrap_or(0))?,
@@ -231,7 +274,7 @@ pub fn call_social(op: &str, req: &Value) -> Option<Result<Value>> {
             _ => return Err(Error::new("BAD_INPUT", format!("unknown op \"{op}\""))),
         })
     };
-    op.starts_with("social.").then(run)
+    (op.starts_with("social.") || op.starts_with("identity.")).then(run)
 }
 
 /// MLS groups (CVP-022).
