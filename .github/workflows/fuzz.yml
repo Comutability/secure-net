@@ -1,0 +1,44 @@
+# A long fuzz run of the JSON API (rust/secure-net-core/tests/fuzz_api.rs): weekly, and by hand.
+# Every pull request already runs it briefly (300 rounds, a fixed seed) as part of `cargo test`;
+# this one runs 200,000 rounds from a new seed each time. A failure prints the seed, so anyone can
+# replay it: SECURE_NET_FUZZ_SEED=<seed> SECURE_NET_FUZZ_ITERS=200000 cargo test --release --test fuzz_api
+name: Fuzz
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Seed to replay (leave empty for a new one)"
+        required: false
+      iterations:
+        description: "Rounds per test"
+        required: false
+        default: "200000"
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Fuzz the JSON API
+        working-directory: rust
+        env:
+          SECURE_NET_FUZZ_ITERS: ${{ inputs.iterations || '200000' }}
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          # Refuse a count the test would quietly replace with its default (300) or skip (0).
+          case "$SECURE_NET_FUZZ_ITERS" in
+            ''|*[!0-9]*|0*) echo "Rounds must be a whole number from 1 to 100000000, written without commas: got '$SECURE_NET_FUZZ_ITERS'"; exit 1 ;;
+          esac
+          if [ "${#SECURE_NET_FUZZ_ITERS}" -gt 9 ] || [ "$SECURE_NET_FUZZ_ITERS" -gt 100000000 ]; then echo "Rounds must be at most 100000000"; exit 1; fi
+          case "$INPUT_SEED" in
+            *[!0-9]*) echo "The seed must be a whole number: got '$INPUT_SEED'"; exit 1 ;;
+          esac
+          if [ "${#INPUT_SEED}" -gt 19 ]; then echo "The seed must be at most 19 digits"; exit 1; fi
+          seed="${INPUT_SEED:-$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}"
+          echo "Seed: $seed (replay with SECURE_NET_FUZZ_SEED=$seed)" | tee -a "$GITHUB_STEP_SUMMARY"
+          SECURE_NET_FUZZ_SEED="$seed" cargo test --locked --release -p secure-net-core --test fuzz_api

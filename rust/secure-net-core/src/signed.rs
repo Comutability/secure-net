@@ -153,6 +153,17 @@ pub fn verify_mldsa(sig: &str, bytes: &[u8], public: &str) -> bool {
 /// Whether one signature over a record is good, given the signer's public key. The key decides
 /// what is required, never the signature: a quantum-resistant key's records need both halves.
 pub fn check_signature(record: &Value, sig: &Value, public_key: &str) -> bool {
+    check_signature_spelled(record, sig, public_key, true)
+}
+
+/// Like `check_signature`, but also accepts a signature spelled non-canonically. Only for records
+/// whose job is to take something away, such as consent revocations: refusing one of those
+/// because of its spelling would leave access open that its signer meant to close.
+pub fn check_signature_any_spelling(record: &Value, sig: &Value, public_key: &str) -> bool {
+    check_signature_spelled(record, sig, public_key, false)
+}
+
+fn check_signature_spelled(record: &Value, sig: &Value, public_key: &str, canonical_only: bool) -> bool {
     let (Some(value), Some(kid), Some(alg)) = (sig["value"].as_str(), sig["kid"].as_str(), sig["alg"].as_str()) else { return false };
     if key_id(public_key).ok().as_deref() != Some(kid) {
         return false;
@@ -161,6 +172,12 @@ pub fn check_signature(record: &Value, sig: &Value, public_key: &str) -> bool {
     let ed_pub = halves.next().unwrap_or("");
     let pq_pub = halves.next();
     if alg != if pq_pub.is_some() { HYBRID_ALG } else { ALG } {
+        return false;
+    }
+    // One spelling per signature (CVP-002): otherwise a record's id, which covers its signature,
+    // could be changed without changing what was signed. Checked after the cheap checks above,
+    // and `pq` only when the key has a post-quantum half.
+    if canonical_only && (!crate::bytes::is_canonical_b64u(value) || (pq_pub.is_some() && !sig["pq"].as_str().is_some_and(crate::bytes::is_canonical_b64u))) {
         return false;
     }
     let Some(kind) = record["kind"].as_str() else { return false };

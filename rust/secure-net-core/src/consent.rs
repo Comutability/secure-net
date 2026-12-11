@@ -69,7 +69,9 @@ pub fn check(capsule: &Value, grantor_pub: &str, actor: &Value, action: &Value, 
         r["kind"] == REVOCATION
             && r["body"]["capsule"] == id.as_str()
             && r["sig"]["kid"] == b["grantor"]
-            && check_signature(r, &r["sig"], grantor_pub)
+            // A revocation counts however its signature is spelled (CVP-002): a strict check here
+            // would let a re-spelled copy leave open access its grantor closed.
+            && crate::signed::check_signature_any_spelling(r, &r["sig"], grantor_pub)
             && date_parse(r["body"]["at"].as_str().unwrap_or("")).is_some_and(|t| t <= now)
     });
     if revoked {

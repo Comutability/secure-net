@@ -27,6 +27,13 @@ pub fn from_b64u(s: &str) -> Result<Vec<u8>> {
     B64U.decode(s).map_err(|_| Error::new("BAD_INPUT", "not base64url"))
 }
 
+/// Whether a string is the one canonical base64url spelling of its bytes: decoding and encoding
+/// again gives the same text. The decoder ignores the unused bits in the last character (as
+/// `atob` does), so without this check one value has several spellings.
+pub fn is_canonical_b64u(s: &str) -> bool {
+    from_b64u(s).is_ok_and(|b| b64u(&b) == s)
+}
+
 /// Whether a string is non-empty base64url (the `^[A-Za-z0-9_-]+$` test the JavaScript uses).
 pub fn is_b64u(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
